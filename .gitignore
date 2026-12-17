@@ -1,0 +1,10 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Node dependencies
+node_modules/

@@ -1,0 +1,29 @@
+:root {
+  --bg-canvas: #F5F7FA;
+  --bg-surface: #FFFFFF;
+  --bg-recessed: #E9EEF4;
+  --bg-hover: #EFF4FA;
+
+  --ink-primary: #141B24;
+  --ink-secondary: #526071;
+  --ink-muted: #7B8898;
+
+  --border-hairline: #CBD5E1;
+  --border-strong: #94A3B8;
+
+  --accent-primary: #0F52BA;
+  --accent-primary-hover: #0B4094;
+  --accent-primary-soft: rgba(15, 82, 186, 0.12);
+  --accent-primary-active: rgba(15, 82, 186, 0.22);
+
+  --accent-playhead: #D9381E;
+  --accent-success: #0E7C5B;
+  --accent-success-soft: rgba(14, 124, 91, 0.12);
+  --accent-danger: #B91C1C;
+  --accent-danger-soft: rgba(185, 28, 28, 0.1);
+
+  --stage-bg: #0E1116;
+
+  --font-sans: 'BIZ UDPGothic', 'Yu Gothic UI', 'Meiryo', sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', monospace;
+}
