@@ -1,4 +1,4 @@
-"""Sliding-window 256px grayscale RAM frame cache using parallel ffmpeg pipelines."""
+"""Sliding-window RAM frame cache (fast 256px gray & original-resolution color) using parallel ffmpeg."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _compute_window(center: int, total: int, size: int) -> tuple[int, int]:
 def _compute_scaled_size(
     width: int, height: int, max_dim: int
 ) -> tuple[int, int] | None:
-    if width <= 0 or height <= 0:
+    if max_dim <= 0 or width <= 0 or height <= 0:
         return None
     longest = max(width, height)
     if longest <= max_dim:
@@ -57,19 +57,24 @@ def _compute_scaled_size(
     return out_w, out_h
 
 
-def _encode_cv_gray(frame: object, max_dim: int = 256, quality: int = 40) -> bytes | None:
+def _encode_cv_frame(
+    frame: object,
+    max_dim: int = 256,
+    grayscale: bool = True,
+    quality: int = 40,
+) -> bytes | None:
     import cv2
 
     img = frame
     h, w = img.shape[:2]
     longest = max(h, w)
-    if longest > max_dim and longest > 0:
+    if max_dim > 0 and longest > max_dim and longest > 0:
         scale = max_dim / float(longest)
         new_w = max(2, int(round(w * scale)) & ~1)
         new_h = max(2, int(round(h * scale)) & ~1)
         img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
-    if len(img.shape) == 3:
+    if grayscale and len(img.shape) == 3:
         img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
     ok_enc, buf = cv2.imencode(
@@ -81,19 +86,34 @@ def _encode_cv_gray(frame: object, max_dim: int = 256, quality: int = 40) -> byt
 
 
 class FrameCache:
-    """Thread-safe 256px grayscale RAM frame cache fed by parallel ffmpeg workers."""
+    """Thread-safe sliding-window RAM frame cache fed by parallel ffmpeg workers."""
 
     def __init__(
         self,
         max_dim: int = 256,
+        grayscale: bool = True,
         window_size: int = 10500,
         jpeg_qscale: int = 15,
         max_workers: int = 8,
+        tier1_size: int = 300,
+        chunk_size: int = 1000,
+        abort_jump_threshold: int = 400,
+        evict_margin: int = 600,
+        auto_start: bool = True,
     ) -> None:
         self._max_dim = max_dim
+        self._grayscale = grayscale
         self._window_size = window_size
         self._jpeg_qscale = jpeg_qscale
         self._max_workers = max_workers
+        self._tier1_size = tier1_size
+        self._chunk_size = chunk_size
+        self._abort_jump_threshold = max(
+            abort_jump_threshold, window_size // 3
+        )
+        self._evict_margin = evict_margin
+        self._hard_cap = window_size + evict_margin * 2
+        self._auto_start = auto_start
 
         self._cache_lock = threading.Lock()
         self._read_lock = threading.Lock()
@@ -129,7 +149,7 @@ class FrameCache:
         height: int = 0,
         codec_name: str = "",
     ) -> None:
-        """Reset cache for a new video file and start parallel background prefetcher."""
+        """Reset cache for a new video file and optionally start background prefetcher."""
         self.close()
         with self._cache_lock:
             self._file_path = file_path
@@ -147,13 +167,22 @@ class FrameCache:
             self._frames.clear()
             self._attempted.clear()
 
+        if self._auto_start:
+            self._ensure_worker_started()
+
+    def _ensure_worker_started(self) -> None:
+        with self._cache_lock:
+            if self._stop_flag or self._file_path is None:
+                return
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._prefetch_loop,
+                daemon=True,
+                name="movcut-frame-prefetch",
+            )
+            self._worker.start()
         self._wake_event.set()
-        self._worker = threading.Thread(
-            target=self._prefetch_loop,
-            daemon=True,
-            name="movcut-frame-prefetch",
-        )
-        self._worker.start()
 
     def _terminate_active_procs(self) -> None:
         with self._proc_lock:
@@ -170,12 +199,13 @@ class FrameCache:
         with self._cache_lock:
             self._stop_flag = True
             self._generation += 1
+            worker = self._worker
+            self._worker = None
         self._wake_event.set()
         self._terminate_active_procs()
 
-        if self._worker is not None and self._worker.is_alive():
-            self._worker.join(timeout=2.0)
-        self._worker = None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
 
         with self._read_lock:
             if self._sync_cap is not None:
@@ -190,11 +220,21 @@ class FrameCache:
             self._attempted.clear()
             self._file_path = None
 
+    def release_memory(self) -> None:
+        """Abort active ffmpeg workers and clear RAM cache without closing the video."""
+        with self._cache_lock:
+            self._generation += 1
+            self._frames.clear()
+            self._attempted.clear()
+        self._terminate_active_procs()
+
     def request_center(self, center_frame: int) -> dict[str, int]:
-        """Update target center frame and wake prefetcher."""
+        """Update target center frame and wake prefetcher (lazy-starting worker if needed)."""
         with self._cache_lock:
             clamped = max(0, min(self._total_frames - 1, center_frame))
-            moved_far = abs(clamped - self._target_center) > 400
+            moved_far = (
+                abs(clamped - self._target_center) > self._abort_jump_threshold
+            )
             self._target_center = clamped
             count = len(self._frames)
             cached_min = min(self._frames) if count else -1
@@ -202,6 +242,7 @@ class FrameCache:
             target_count = min(self._total_frames, self._window_size)
         if moved_far:
             self._terminate_active_procs()
+        self._ensure_worker_started()
         self._wake_event.set()
         return {
             "center": clamped,
@@ -212,7 +253,7 @@ class FrameCache:
         }
 
     def get_frame(self, frame_idx: int) -> bytes | None:
-        """Return cached 256px grayscale JPEG or decode synchronously on a cold miss."""
+        """Return cached JPEG or decode synchronously on a cold miss."""
         with self._cache_lock:
             if self._file_path is None:
                 return None
@@ -228,6 +269,7 @@ class FrameCache:
         except ImportError:
             return None
 
+        cv_quality = 40 if self._grayscale else 85
         encoded: bytes | None = None
         with self._read_lock:
             with self._cache_lock:
@@ -241,7 +283,12 @@ class FrameCache:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, idx)  # type: ignore[attr-defined]
                 ok, frame = cap.read()  # type: ignore[attr-defined]
                 if ok and frame is not None:
-                    encoded = _encode_cv_gray(frame, self._max_dim, quality=40)
+                    encoded = _encode_cv_frame(
+                        frame,
+                        max_dim=self._max_dim,
+                        grayscale=self._grayscale,
+                        quality=cv_quality,
+                    )
 
         if encoded is not None:
             with self._cache_lock:
@@ -271,14 +318,21 @@ class FrameCache:
         with self._cache_lock:
             total = self._total_frames
             full_lo, full_hi = _compute_window(center, total, self._window_size)
-            lo = full_lo - 600
-            hi = full_hi + 600
+            lo = full_lo - self._evict_margin
+            hi = full_hi + self._evict_margin
             stale = [k for k in self._frames if k < lo or k > hi]
             for k in stale:
                 del self._frames[k]
             stale_att = [k for k in self._attempted if k < lo or k > hi]
             for k in stale_att:
                 self._attempted.discard(k)
+            if len(self._frames) > self._hard_cap:
+                excess = len(self._frames) - self._hard_cap
+                farthest = sorted(
+                    self._frames.keys(), key=lambda f: abs(f - center), reverse=True
+                )[:excess]
+                for k in farthest:
+                    del self._frames[k]
 
     def _build_ffmpeg_cmd(
         self,
@@ -315,17 +369,24 @@ class FrameCache:
             ]
         )
 
-        if use_cuvid:
-            vf = "format=gray"
-        elif scaled is not None:
-            vf = f"scale={scaled[0]}:{scaled[1]}:flags=fast_bilinear,format=gray"
-        else:
-            vf = f"scale={self._max_dim}:-2:flags=fast_bilinear,format=gray"
+        vf_parts: list[str] = []
+        if not use_cuvid and self._max_dim > 0:
+            if scaled is not None:
+                vf_parts.append(
+                    f"scale={scaled[0]}:{scaled[1]}:flags=fast_bilinear"
+                )
+            else:
+                vf_parts.append(
+                    f"scale={self._max_dim}:-2:flags=fast_bilinear"
+                )
+        if self._grayscale:
+            vf_parts.append("format=gray")
+
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
 
         cmd.extend(
             [
-                "-vf",
-                vf,
                 "-c:v",
                 "mjpeg",
                 "-q:v",
@@ -353,10 +414,17 @@ class FrameCache:
         def flush_pending() -> None:
             if not pending:
                 return
+            need_evict = False
+            evict_center = initial_center
             with self._cache_lock:
                 if self._generation == gen and not self._stop_flag:
                     self._frames.update(pending)
+                    if len(self._frames) > self._hard_cap:
+                        need_evict = True
+                        evict_center = self._target_center
             pending.clear()
+            if need_evict:
+                self._evict_outside(evict_center)
 
         with subprocess.Popen(
             cmd,
@@ -374,7 +442,8 @@ class FrameCache:
                         if (
                             self._stop_flag
                             or self._generation != gen
-                            or abs(self._target_center - initial_center) > 400
+                            or abs(self._target_center - initial_center)
+                            > self._abort_jump_threshold
                         ):
                             aborted = True
                             break
@@ -399,7 +468,7 @@ class FrameCache:
                         del buf[: e_idx + 2]
                         pending[start_frame + emitted] = jpg
                         emitted += 1
-                        if len(pending) >= 16:
+                        if len(pending) >= 12:
                             flush_pending()
 
                 if aborted and proc.poll() is None:
@@ -439,12 +508,12 @@ class FrameCache:
                     if self._generation == gen:
                         self._attempted.update(range(start_frame, start_frame + count))
                 return emitted
-            # Check if aborted vs actual GPU decode failure
             with self._cache_lock:
                 if (
                     self._stop_flag
                     or self._generation != gen
-                    or abs(self._target_center - initial_center) > 400
+                    or abs(self._target_center - initial_center)
+                    > self._abort_jump_threshold
                 ):
                     return emitted
                 self._cuvid_enabled = False
@@ -459,7 +528,8 @@ class FrameCache:
             if (
                 self._generation == gen
                 and not self._stop_flag
-                and abs(self._target_center - initial_center) <= 400
+                and abs(self._target_center - initial_center)
+                <= self._abort_jump_threshold
             ):
                 self._attempted.update(range(start_frame, start_frame + count))
         return emitted
@@ -499,15 +569,21 @@ class FrameCache:
                 center = self._target_center
                 total = self._total_frames
 
-            # Tier 1: Immediate 300-frame neighborhood via single fast worker
-            t1_lo, t1_hi = _compute_window(center, total, 300)
-            t1_chunks = self._collect_missing_chunks(t1_lo, t1_hi, chunk_size=300)
+            # Always evict frames outside the new window immediately before decoding
+            self._evict_outside(center)
+
+            # Tier 1: Immediate neighborhood via single fast worker
+            t1_lo, t1_hi = _compute_window(center, total, self._tier1_size)
+            t1_chunks = self._collect_missing_chunks(
+                t1_lo, t1_hi, chunk_size=self._tier1_size
+            )
             for s, c in t1_chunks:
                 with self._cache_lock:
                     if (
                         self._stop_flag
                         or self._generation != gen
-                        or abs(self._target_center - center) > 400
+                        or abs(self._target_center - center)
+                        > self._abort_jump_threshold
                     ):
                         break
                 self._stream_chunk_ffmpeg(s, c, gen, center)
@@ -516,17 +592,18 @@ class FrameCache:
                 if (
                     self._stop_flag
                     or self._generation != gen
-                    or abs(self._target_center - center) > 400
+                    or abs(self._target_center - center)
+                    > self._abort_jump_threshold
                 ):
                     continue
 
-            # Tier 2: Full 10,500-frame window in parallel across multiple ffmpeg workers
+            # Tier 2: Full sliding window in parallel across multiple ffmpeg workers
             win_lo, win_hi = _compute_window(center, total, self._window_size)
             fwd_chunks = self._collect_missing_chunks(
-                min(win_hi + 1, t1_hi + 1), win_hi, chunk_size=1000
+                min(win_hi + 1, t1_hi + 1), win_hi, chunk_size=self._chunk_size
             )
             bwd_chunks = self._collect_missing_chunks(
-                win_lo, max(win_lo - 1, t1_lo - 1), chunk_size=1000
+                win_lo, max(win_lo - 1, t1_lo - 1), chunk_size=self._chunk_size
             )
             bwd_chunks.reverse()
             all_chunks = fwd_chunks + bwd_chunks

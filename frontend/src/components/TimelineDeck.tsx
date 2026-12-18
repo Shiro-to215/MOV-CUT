@@ -284,7 +284,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
               </span>
             </span>
           ) : (
-            <span>矢印キーで1f移動（Shiftで10f）</span>
+            <span>矢印キーで1f移動（Shiftで10f / Ctrlで20f）</span>
           )}
         </div>
 

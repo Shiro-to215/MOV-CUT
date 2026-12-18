@@ -19,6 +19,7 @@ export interface VideoInfo {
   frame_url_template: string;
   prefetch_url_template: string;
   batch_url_template: string;
+  release_url_template?: string;
 }
 
 export interface Clip {

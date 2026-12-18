@@ -1,13 +1,50 @@
-import { VideoInfo } from '../types/video';
+import { PreviewQuality, VideoInfo } from '../types/video';
 
-const WINDOW_SIZE = 10500;
-const BLOB_KEEP_MARGIN = 600;
-const BITMAP_DECODE_RADIUS = 250;
-const BITMAP_BACK_RADIUS = 80;
-const BITMAP_KEEP_RADIUS = 350;
-const BATCH_SIZE = 1000;
-const PULL_INTERVAL_MS = 150;
-const MAINTENANCE_INTERVAL_MS = 250;
+interface BufferConfig {
+  windowSize: number;
+  blobKeepMargin: number;
+  bitmapDecodeRadius: number;
+  bitmapBackRadius: number;
+  bitmapKeepRadius: number;
+  batchSize: number;
+  pullIntervalMs: number;
+  maintenanceIntervalMs: number;
+  prefetchTriggerDist: number;
+  batchAbortDist: number;
+}
+
+function getBufferConfig(
+  video: VideoInfo,
+  quality: PreviewQuality
+): BufferConfig {
+  if (quality === 'original') {
+    const isUltraHD = video.width * video.height > 2_500_000;
+    return {
+      windowSize: 240,
+      blobKeepMargin: 40,
+      bitmapDecodeRadius: isUltraHD ? 12 : 28,
+      bitmapBackRadius: isUltraHD ? 6 : 12,
+      bitmapKeepRadius: isUltraHD ? 20 : 45,
+      batchSize: 40,
+      pullIntervalMs: 120,
+      maintenanceIntervalMs: 180,
+      prefetchTriggerDist: 15,
+      batchAbortDist: 60,
+    };
+  }
+  return {
+    windowSize: 10500,
+    blobKeepMargin: 600,
+    bitmapDecodeRadius: 250,
+    bitmapBackRadius: 80,
+    bitmapKeepRadius: 350,
+    batchSize: 1000,
+    pullIntervalMs: 150,
+    maintenanceIntervalMs: 250,
+    prefetchTriggerDist: 40,
+    batchAbortDist: 120,
+  };
+}
 
 export function computeFrameWindow(
   center: number,
@@ -49,6 +86,8 @@ function createZeroClampYield(): () => Promise<void> {
 
 export class FastFrameBuffer {
   private readonly video: VideoInfo;
+  private readonly quality: PreviewQuality;
+  private readonly cfg: BufferConfig;
   private readonly onStatsChange?: (
     cachedCount: number,
     targetCount: number
@@ -76,14 +115,60 @@ export class FastFrameBuffer {
 
   constructor(
     video: VideoInfo,
+    quality: PreviewQuality = 'fast',
     onStatsChange?: (cachedCount: number, targetCount: number) => void
   ) {
     this.video = video;
+    this.quality = quality;
+    this.cfg = getBufferConfig(video, quality);
     this.onStatsChange = onStatsChange;
+  }
+
+  getTargetWindowSize(): number {
+    return Math.min(Math.max(1, this.video.total_frames), this.cfg.windowSize);
   }
 
   getBitmapSync(frame: number): ImageBitmap | null {
     return this.bitmaps.get(frame) ?? null;
+  }
+
+  pauseBackgroundPull(): void {
+    this.coldFetchController?.abort();
+    this.coldFetchController = null;
+    if (this.pullTimer !== null) {
+      window.clearTimeout(this.pullTimer);
+      this.pullTimer = null;
+    }
+    if (this.maintenanceTimer !== null) {
+      window.clearTimeout(this.maintenanceTimer);
+      this.maintenanceTimer = null;
+    }
+  }
+
+  /** Close all decoded GPU ImageBitmaps while preserving compressed JPEG blobs. */
+  releaseBitmaps(): void {
+    for (const bmp of this.bitmaps.values()) {
+      bmp.close();
+    }
+    this.bitmaps.clear();
+  }
+
+  /** Free both GPU ImageBitmaps and compressed RAM blobs, plus tell backend to clear. */
+  releaseMemory(): void {
+    this.pauseBackgroundPull();
+    this.releaseBitmaps();
+    this.blobs.clear();
+    this.pendingFrames.clear();
+    this.lastPrefetchCenter = -10000;
+    this.lastEmittedCached = -1;
+    this.onStatsChange?.(0, this.getTargetWindowSize());
+    if (this.video.release_url_template) {
+      const url = this.video.release_url_template.replace(
+        '{quality}',
+        this.quality
+      );
+      void fetch(url).catch(() => undefined);
+    }
   }
 
   ensureFrame(
@@ -118,7 +203,7 @@ export class FastFrameBuffer {
           const url = `${this.video.frame_url_template.replace(
             '{frame}',
             String(frame)
-          )}&max_dim=256`;
+          )}&quality=${this.quality}`;
           const resp = await fetch(url, { signal: controller.signal });
           if (!resp.ok || this.disposed) return null;
           blob = await resp.blob();
@@ -178,7 +263,7 @@ export class FastFrameBuffer {
   private scheduleMaintenance(): void {
     if (this.disposed) return;
     const elapsed = performance.now() - this.lastMaintenanceAt;
-    if (elapsed >= MAINTENANCE_INTERVAL_MS) {
+    if (elapsed >= this.cfg.maintenanceIntervalMs) {
       this.runMaintenance();
       return;
     }
@@ -186,7 +271,7 @@ export class FastFrameBuffer {
       this.maintenanceTimer = window.setTimeout(() => {
         this.maintenanceTimer = null;
         if (!this.disposed) this.runMaintenance();
-      }, MAINTENANCE_INTERVAL_MS - elapsed);
+      }, this.cfg.maintenanceIntervalMs - elapsed);
     }
   }
 
@@ -198,12 +283,12 @@ export class FastFrameBuffer {
     this.evictFar(center);
 
     const dist = Math.abs(center - this.lastPrefetchCenter);
-    if (dist >= 40) {
+    if (dist >= this.cfg.prefetchTriggerDist) {
       this.lastPrefetchCenter = center;
-      const prefetchUrl = this.video.prefetch_url_template.replace(
+      const prefetchUrl = `${this.video.prefetch_url_template.replace(
         '{center}',
         String(center)
-      );
+      )}&quality=${this.quality}`;
       void fetch(prefetchUrl).catch(() => undefined);
     }
 
@@ -216,7 +301,7 @@ export class FastFrameBuffer {
 
   private hasFullWindowCached(centerFrame: number): boolean {
     const total = Math.max(1, this.video.total_frames);
-    const [lo, hi] = computeFrameWindow(centerFrame, total, WINDOW_SIZE);
+    const [lo, hi] = computeFrameWindow(centerFrame, total, this.cfg.windowSize);
     for (let f = lo; f <= hi; f += 1) {
       if (!this.blobs.has(f)) return false;
     }
@@ -228,7 +313,7 @@ export class FastFrameBuffer {
     target: number;
   } {
     const total = Math.max(1, this.video.total_frames);
-    const [lo, hi] = computeFrameWindow(centerFrame, total, WINDOW_SIZE);
+    const [lo, hi] = computeFrameWindow(centerFrame, total, this.cfg.windowSize);
     let cached = 0;
     for (let f = lo; f <= hi; f += 1) {
       if (this.blobs.has(f)) cached += 1;
@@ -243,7 +328,7 @@ export class FastFrameBuffer {
     if (
       !force &&
       cached < target &&
-      (now - this.lastStatsEmitAt < 250 || cached === this.lastEmittedCached)
+      (now - this.lastStatsEmitAt < 200 || cached === this.lastEmittedCached)
     ) {
       return;
     }
@@ -268,7 +353,7 @@ export class FastFrameBuffer {
     if (!this.hasFullWindowCached(this.activeCenter)) {
       this.pullTimer = window.setTimeout(() => {
         void this.pullStep();
-      }, PULL_INTERVAL_MS);
+      }, this.cfg.pullIntervalMs);
     } else {
       this.emitStats(true);
     }
@@ -280,25 +365,31 @@ export class FastFrameBuffer {
 
     try {
       const total = Math.max(1, this.video.total_frames);
-      const [winLo, winHi] = computeFrameWindow(centerFrame, total, WINDOW_SIZE);
+      const [winLo, winHi] = computeFrameWindow(
+        centerFrame,
+        total,
+        this.cfg.windowSize
+      );
 
       const [nearLo, nearHi] = computeFrameWindow(
         centerFrame,
         total,
-        BATCH_SIZE
+        this.cfg.batchSize
       );
       const windows: Array<[number, number]> = [[nearLo, nearHi]];
 
-      for (let s = nearHi + 1; s <= winHi; s += BATCH_SIZE) {
-        windows.push([s, Math.min(winHi, s + BATCH_SIZE - 1)]);
+      for (let s = nearHi + 1; s <= winHi; s += this.cfg.batchSize) {
+        windows.push([s, Math.min(winHi, s + this.cfg.batchSize - 1)]);
       }
-      for (let e = nearLo - 1; e >= winLo; e -= BATCH_SIZE) {
-        windows.push([Math.max(winLo, e - BATCH_SIZE + 1), e]);
+      for (let e = nearLo - 1; e >= winLo; e -= this.cfg.batchSize) {
+        windows.push([Math.max(winLo, e - this.cfg.batchSize + 1), e]);
       }
 
       for (const [start, end] of windows) {
         if (this.disposed) break;
-        if (Math.abs(this.activeCenter - centerFrame) > 120) break;
+        if (Math.abs(this.activeCenter - centerFrame) > this.cfg.batchAbortDist) {
+          break;
+        }
 
         let missingCount = 0;
         for (let f = start; f <= end; f += 1) {
@@ -309,9 +400,9 @@ export class FastFrameBuffer {
         if (missingCount === 0) continue;
 
         const count = end - start + 1;
-        const url = this.video.batch_url_template
+        const url = `${this.video.batch_url_template
           .replace('{start}', String(start))
-          .replace('{count}', String(count));
+          .replace('{count}', String(count))}&quality=${this.quality}`;
 
         const resp = await fetch(url);
         if (!resp.ok || this.disposed) continue;
@@ -361,14 +452,14 @@ export class FastFrameBuffer {
     const center = this.activeCenter;
     const dir = this.direction;
 
-    for (let d = 0; d <= BITMAP_DECODE_RADIUS; d += 1) {
+    for (let d = 0; d <= this.cfg.bitmapDecodeRadius; d += 1) {
       const f = center + dir * d;
       if (f < 0 || f >= total) continue;
       if (this.bitmaps.has(f)) continue;
       const blob = this.blobs.get(f);
       if (blob) return { frame: f, blob };
     }
-    for (let d = 1; d <= BITMAP_BACK_RADIUS; d += 1) {
+    for (let d = 1; d <= this.cfg.bitmapBackRadius; d += 1) {
       const f = center - dir * d;
       if (f < 0 || f >= total) continue;
       if (this.bitmaps.has(f)) continue;
@@ -418,35 +509,52 @@ export class FastFrameBuffer {
 
   private evictFar(centerFrame: number): void {
     for (const [f, bmp] of this.bitmaps) {
-      if (Math.abs(f - centerFrame) > BITMAP_KEEP_RADIUS) {
+      if (Math.abs(f - centerFrame) > this.cfg.bitmapKeepRadius) {
         bmp.close();
         this.bitmaps.delete(f);
       }
     }
+    const maxBitmaps = this.cfg.bitmapKeepRadius * 2 + 20;
+    const dropBitmaps = this.bitmaps.size - maxBitmaps;
+    if (dropBitmaps > 0) {
+      const sorted = Array.from(this.bitmaps.keys()).sort(
+        (a, b) => Math.abs(b - centerFrame) - Math.abs(a - centerFrame)
+      );
+      for (let i = 0; i < dropBitmaps; i += 1) {
+        const k = sorted[i];
+        this.bitmaps.get(k)?.close();
+        this.bitmaps.delete(k);
+      }
+    }
 
     const total = Math.max(1, this.video.total_frames);
-    const [winLo, winHi] = computeFrameWindow(centerFrame, total, WINDOW_SIZE);
-    const keepLo = winLo - BLOB_KEEP_MARGIN;
-    const keepHi = winHi + BLOB_KEEP_MARGIN;
+    const [winLo, winHi] = computeFrameWindow(
+      centerFrame,
+      total,
+      this.cfg.windowSize
+    );
+    const keepLo = winLo - this.cfg.blobKeepMargin;
+    const keepHi = winHi + this.cfg.blobKeepMargin;
     for (const f of this.blobs.keys()) {
       if (f < keepLo || f > keepHi) {
         this.blobs.delete(f);
+      }
+    }
+    const maxBlobs = this.cfg.windowSize + this.cfg.blobKeepMargin * 2;
+    const dropBlobs = this.blobs.size - maxBlobs;
+    if (dropBlobs > 0) {
+      const sorted = Array.from(this.blobs.keys()).sort(
+        (a, b) => Math.abs(b - centerFrame) - Math.abs(a - centerFrame)
+      );
+      for (let i = 0; i < dropBlobs; i += 1) {
+        this.blobs.delete(sorted[i]);
       }
     }
   }
 
   dispose(): void {
     this.disposed = true;
-    this.coldFetchController?.abort();
-    this.coldFetchController = null;
-    if (this.pullTimer !== null) {
-      window.clearTimeout(this.pullTimer);
-      this.pullTimer = null;
-    }
-    if (this.maintenanceTimer !== null) {
-      window.clearTimeout(this.maintenanceTimer);
-      this.maintenanceTimer = null;
-    }
+    this.pauseBackgroundPull();
     for (const bmp of this.bitmaps.values()) {
       bmp.close();
     }

@@ -25,6 +25,34 @@ _MIME_OVERRIDES = {
 }
 
 
+_IGNORED_SOCKET_ERRORS = (
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ConnectionResetError,
+    TimeoutError,
+)
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses normal browser keep-alive disconnects."""
+
+    daemon_threads = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        import sys
+
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, _IGNORED_SOCKET_ERRORS):
+            return
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (
+            10053,
+            10054,
+            10038,
+        ):
+            return
+        super().handle_error(request, client_address)
+
+
 class MediaServer:
     """Daemon ThreadingHTTPServer supporting HTTP Range requests and 480px RAM frame cache."""
 
@@ -33,6 +61,7 @@ class MediaServer:
         self._tokens: dict[str, Path] = {}
         self._captures: dict[str, object] = {}
         self._frame_caches: dict[str, FrameCache] = {}
+        self._hq_caches: dict[str, FrameCache] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._port: int = 0
@@ -45,9 +74,20 @@ class MediaServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 5.0
 
             def log_message(self, format: str, *args: object) -> None:
                 return
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except _IGNORED_SOCKET_ERRORS:
+                    return
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in (10053, 10054, 10038):
+                        return
+                    raise
 
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
@@ -75,6 +115,7 @@ class MediaServer:
                 if parsed.path == "/frame":
                     frame_str = (params.get("frame") or ["0"])[0]
                     max_dim_str = (params.get("max_dim") or [""])[0]
+                    quality = (params.get("quality") or [""])[0].lower()
                     try:
                         frame_idx = max(0, int(frame_str))
                     except ValueError:
@@ -83,21 +124,25 @@ class MediaServer:
                         max_dim = int(max_dim_str) if max_dim_str else 0
                     except ValueError:
                         max_dim = 0
-                    parent._serve_frame(self, token, file_path, frame_idx, max_dim)
+                    parent._serve_frame(
+                        self, token, file_path, frame_idx, max_dim, quality
+                    )
                     return
 
                 if parsed.path == "/prefetch":
                     center_str = (params.get("center") or ["0"])[0]
+                    quality = (params.get("quality") or ["fast"])[0].lower()
                     try:
                         center = max(0, int(center_str))
                     except ValueError:
                         center = 0
-                    parent._serve_prefetch(self, token, center)
+                    parent._serve_prefetch(self, token, center, quality)
                     return
 
                 if parsed.path == "/frames_batch":
                     start_str = (params.get("start") or ["0"])[0]
                     count_str = (params.get("count") or ["120"])[0]
+                    quality = (params.get("quality") or ["fast"])[0].lower()
                     try:
                         start_frame = max(0, int(start_str))
                     except ValueError:
@@ -106,7 +151,14 @@ class MediaServer:
                         count = max(1, min(1500, int(count_str)))
                     except ValueError:
                         count = 1000
-                    parent._serve_frames_batch(self, token, start_frame, count)
+                    parent._serve_frames_batch(
+                        self, token, start_frame, count, quality
+                    )
+                    return
+
+                if parsed.path == "/release":
+                    quality = (params.get("quality") or ["original"])[0].lower()
+                    parent._serve_release(self, token, quality)
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
@@ -131,8 +183,7 @@ class MediaServer:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
+        self._server = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -156,10 +207,41 @@ class MediaServer:
         self.start()
         token = uuid.uuid4().hex
         path_obj = Path(file_path)
-        cache = FrameCache(
-            max_dim=256, window_size=10500, jpeg_qscale=15, max_workers=8
+        fast_cache = FrameCache(
+            max_dim=256,
+            grayscale=True,
+            window_size=10500,
+            jpeg_qscale=15,
+            max_workers=8,
+            tier1_size=300,
+            chunk_size=1000,
+            abort_jump_threshold=400,
+            evict_margin=600,
+            auto_start=True,
         )
-        cache.open(
+        fast_cache.open(
+            path_obj,
+            total_frames=max(1, total_frames),
+            fps=fps,
+            fps_str=fps_str,
+            width=width,
+            height=height,
+            codec_name=codec_name,
+        )
+
+        hq_cache = FrameCache(
+            max_dim=0,
+            grayscale=False,
+            window_size=240,
+            jpeg_qscale=4,
+            max_workers=6,
+            tier1_size=40,
+            chunk_size=60,
+            abort_jump_threshold=100,
+            evict_margin=40,
+            auto_start=False,
+        )
+        hq_cache.open(
             path_obj,
             total_frames=max(1, total_frames),
             fps=fps,
@@ -179,17 +261,23 @@ class MediaServer:
             for old_cache in self._frame_caches.values():
                 old_cache.close()
             self._frame_caches.clear()
+            for old_hq in self._hq_caches.values():
+                old_hq.close()
+            self._hq_caches.clear()
 
             self._tokens[token] = path_obj
-            self._frame_caches[token] = cache
+            self._frame_caches[token] = fast_cache
+            self._hq_caches[token] = hq_cache
         return token
 
     def get_path(self, token: str) -> Path | None:
         with self._lock:
             return self._tokens.get(token)
 
-    def get_cache(self, token: str) -> FrameCache | None:
+    def get_cache(self, token: str, quality: str = "fast") -> FrameCache | None:
         with self._lock:
+            if quality == "original":
+                return self._hq_caches.get(token)
             return self._frame_caches.get(token)
 
     def stop(self) -> None:
@@ -203,6 +291,9 @@ class MediaServer:
             for cache in self._frame_caches.values():
                 cache.close()
             self._frame_caches.clear()
+            for hq in self._hq_caches.values():
+                hq.close()
+            self._hq_caches.clear()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -273,9 +364,15 @@ class MediaServer:
         file_path: Path,
         frame_idx: int,
         max_dim: int,
+        quality: str = "",
     ) -> None:
-        if max_dim > 0:
-            cache = self.get_cache(token)
+        cache_quality = (
+            quality
+            if quality in ("fast", "original")
+            else ("fast" if max_dim > 0 else "")
+        )
+        if cache_quality:
+            cache = self.get_cache(token, cache_quality)
             if cache is not None:
                 jpg_bytes = cache.get_frame(frame_idx)
                 if jpg_bytes is not None:
@@ -322,8 +419,9 @@ class MediaServer:
         handler: BaseHTTPRequestHandler,
         token: str,
         center: int,
+        quality: str = "fast",
     ) -> None:
-        cache = self.get_cache(token)
+        cache = self.get_cache(token, quality)
         if cache is None:
             handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
             return
@@ -337,8 +435,9 @@ class MediaServer:
         token: str,
         start_frame: int,
         count: int,
+        quality: str = "fast",
     ) -> None:
-        cache = self.get_cache(token)
+        cache = self.get_cache(token, quality)
         if cache is None:
             handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
             return
@@ -349,6 +448,17 @@ class MediaServer:
             chunks.append(data)
         payload = b"".join(chunks)
         _send_bytes(handler, "application/octet-stream", payload)
+
+    def _serve_release(
+        self,
+        handler: BaseHTTPRequestHandler,
+        token: str,
+        quality: str,
+    ) -> None:
+        cache = self.get_cache(token, quality)
+        if cache is not None:
+            cache.release_memory()
+        _send_bytes(handler, "application/json", b'{"ok":true}')
 
 
 def _send_bytes(

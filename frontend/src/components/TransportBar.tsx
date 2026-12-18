@@ -162,7 +162,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             }`}
             disabled={!video}
             onClick={() => onChangePreviewQuality('original')}
-            title="元動画のオリジナル画質で表示"
+            title="元画質カラー先読みキャッシュ（前後240fを高速コマ送り）"
           >
             元画質
           </button>

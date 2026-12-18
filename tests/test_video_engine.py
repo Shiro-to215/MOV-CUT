@@ -265,6 +265,51 @@ class VideoEngineTest(unittest.TestCase):
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self.assertIsNotNone(hit_bytes)
                 self.assertLess(elapsed_ms, 5.0)
+
+                # Verify original-quality cache stays lazy until requested, then serves full 1280x720 color
+                hq_cache = server.get_cache(token, quality="original")
+                self.assertIsNotNone(hq_cache)
+                self.assertEqual(len(hq_cache.get_cached_batch(0, 240)), 0)  # type: ignore[union-attr]
+
+                with opener.open(
+                    f"{server.base_url}/prefetch?token={token}&center=100&quality=original",
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                hq_items: list[tuple[int, bytes]] = []
+                deadline = time.perf_counter() + 10.0
+                while time.perf_counter() < deadline:
+                    with opener.open(
+                        f"{server.base_url}/frames_batch?token={token}&start=80&count=40&quality=original",
+                        timeout=5,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        raw = resp.read()
+                    count = struct.unpack("<I", raw[:4])[0]
+                    if count >= 35:
+                        offset = 4
+                        hq_items = []
+                        for _ in range(count):
+                            idx, blen = struct.unpack("<II", raw[offset : offset + 8])
+                            offset += 8
+                            hq_items.append((idx, raw[offset : offset + blen]))
+                            offset += blen
+                        break
+                    time.sleep(0.05)
+
+                self.assertGreaterEqual(len(hq_items), 35)
+                with Image.open(io.BytesIO(hq_items[0][1])) as hq_im:
+                    self.assertEqual(hq_im.size, (1280, 720))
+                    self.assertEqual(hq_im.mode, "RGB")
+
+                # Verify /release frees HQ RAM cache immediately
+                with opener.open(
+                    f"{server.base_url}/release?token={token}&quality=original",
+                    timeout=5,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(len(hq_cache.get_cached_batch(0, 240)), 0)  # type: ignore[union-attr]
             finally:
                 server.stop()
 

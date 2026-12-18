@@ -77,6 +77,9 @@ class Api:
         info["batch_url_template"] = (
             f"{base}/frames_batch?token={token}&start={{start}}&count={{count}}"
         )
+        info["release_url_template"] = (
+            f"{base}/release?token={token}&quality={{quality}}"
+        )
         return info
 
     def select_output_folder(self) -> str | None:

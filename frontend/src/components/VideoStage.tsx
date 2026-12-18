@@ -51,62 +51,88 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const latestFrameRef = useRef<number>(currentFrame);
     const lastDrawnFrameRef = useRef<number>(-1);
+    const lastDrawnQualityRef = useRef<PreviewQuality | null>(null);
+    const activeQualityRef = useRef<PreviewQuality>(previewQuality);
+    activeQualityRef.current = previewQuality;
     const [useFrameFallback, setUseFrameFallback] = useState(false);
-    const [cacheStats, setCacheStats] = useState<{
+    const [fastStats, setFastStats] = useState<{
+      cached: number;
+      target: number;
+    }>({ cached: 0, target: 0 });
+    const [hqStats, setHqStats] = useState<{
       cached: number;
       target: number;
     }>({ cached: 0, target: 0 });
 
-    const frameBuffer = useMemo(
-      () =>
-        video
-          ? new FastFrameBuffer(video, (cached, target) => {
-              setCacheStats({ cached, target });
-            })
-          : null,
-      [video]
-    );
+    const buffers = useMemo(() => {
+      if (!video) return null;
+      return {
+        fast: new FastFrameBuffer(video, 'fast', (cached, target) => {
+          setFastStats({ cached, target });
+        }),
+        original: new FastFrameBuffer(video, 'original', (cached, target) => {
+          setHqStats({ cached, target });
+        }),
+      };
+    }, [video]);
 
     useEffect(() => {
-      setCacheStats({
+      setFastStats({
         cached: 0,
         target: video ? Math.min(video.total_frames, 10500) : 0,
+      });
+      setHqStats({
+        cached: 0,
+        target: video ? Math.min(video.total_frames, 240) : 0,
       });
     }, [video]);
 
     useEffect(() => {
       return () => {
-        frameBuffer?.dispose();
+        buffers?.fast.dispose();
+        buffers?.original.dispose();
       };
-    }, [frameBuffer]);
+    }, [buffers]);
 
     useEffect(() => {
       setUseFrameFallback(false);
       lastDrawnFrameRef.current = -1;
+      lastDrawnQualityRef.current = null;
     }, [video?.token]);
 
-    const showFastCanvas = Boolean(
-      video && previewQuality === 'fast' && !isPlaying
-    );
+    // Release inactive quality GPU/RAM resources when switching preview mode
+    useEffect(() => {
+      if (!buffers) return;
+      if (previewQuality === 'fast') {
+        buffers.original.releaseMemory();
+      } else {
+        buffers.fast.pauseBackgroundPull();
+        buffers.fast.releaseBitmaps();
+      }
+      lastDrawnFrameRef.current = -1;
+    }, [buffers, previewQuality]);
+
+    const activeBuffer = buffers ? buffers[previewQuality] : null;
+    const showCanvas = Boolean(video && !isPlaying);
 
     const paintFrame = useCallback(
       (frame: number) => {
-        if (!video || !frameBuffer) return;
+        if (!video || !activeBuffer) return;
 
         const maxFrame = Math.max(0, video.total_frames - 1);
         const targetFrame = clampFrame(frame, maxFrame);
         latestFrameRef.current = targetFrame;
 
-        if (previewQuality === 'fast') {
-          frameBuffer.prefetchAround(targetFrame);
-        }
+        activeBuffer.prefetchAround(targetFrame);
 
-        if (!showFastCanvas) return;
+        if (!showCanvas) return;
 
         const canvas = canvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
+
+        const qualityAtRequest = previewQuality;
 
         const paintBitmap = (frameIdx: number, bmp: ImageBitmap) => {
           if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -115,15 +141,27 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
           }
           ctx.drawImage(bmp, 0, 0);
           lastDrawnFrameRef.current = frameIdx;
+          lastDrawnQualityRef.current = qualityAtRequest;
         };
 
-        const cached = frameBuffer.getBitmapSync(targetFrame);
+        const cached = activeBuffer.getBitmapSync(targetFrame);
         if (cached) {
-          if (lastDrawnFrameRef.current !== targetFrame) {
+          if (
+            lastDrawnFrameRef.current !== targetFrame ||
+            lastDrawnQualityRef.current !== qualityAtRequest
+          ) {
             paintBitmap(targetFrame, cached);
           }
         } else {
-          frameBuffer.ensureFrame(targetFrame, (readyFrame, bmp) => {
+          activeBuffer.ensureFrame(targetFrame, (readyFrame, bmp) => {
+            if (activeQualityRef.current !== qualityAtRequest) return;
+            if (lastDrawnQualityRef.current !== qualityAtRequest) {
+              // Always accept first frame after switching quality
+              if (readyFrame === latestFrameRef.current || lastDrawnFrameRef.current === -1) {
+                paintBitmap(readyFrame, bmp);
+                return;
+              }
+            }
             const latest = latestFrameRef.current;
             const lastDrawn = lastDrawnFrameRef.current;
             const isCloserToTarget =
@@ -136,7 +174,7 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
           });
         }
       },
-      [video, frameBuffer, previewQuality, showFastCanvas]
+      [video, activeBuffer, previewQuality, showCanvas]
     );
 
     useImperativeHandle(
@@ -165,23 +203,7 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
       }
     }, [isPlaying, video, useFrameFallback, onPlaybackEnd]);
 
-    // Seek <video> when paused (only needed when viewing original quality)
-    useEffect(() => {
-      const el = videoRef.current;
-      if (!el || !video || isPlaying || useFrameFallback || showFastCanvas) return;
-
-      const maxFrame = Math.max(0, video.total_frames - 1);
-      const targetFrame = clampFrame(currentFrame, maxFrame);
-      const targetSec = Math.min(
-        Math.max(0, (targetFrame + 0.05) / video.fps),
-        Math.max(0, video.duration - 0.001)
-      );
-      if (Math.abs(el.currentTime - targetSec) > 0.002) {
-        el.currentTime = targetSec;
-      }
-    }, [currentFrame, isPlaying, video, useFrameFallback, showFastCanvas]);
-
-    // Sync <video> time right before play starts if we were in fast canvas mode
+    // Sync <video> time right before play starts
     useEffect(() => {
       const el = videoRef.current;
       if (!el || !video || !isPlaying || useFrameFallback) return;
@@ -282,12 +304,22 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
       String(Math.max(0, currentFrame))
     );
 
+    const activeStats = previewQuality === 'fast' ? fastStats : hqStats;
+    const badgeLabel =
+      previewQuality === 'fast'
+        ? activeStats.target > 0 && activeStats.cached >= activeStats.target
+          ? `256px モノクロ高速（${activeStats.target.toLocaleString()}f キャッシュ済）`
+          : `256px モノクロ高速（先読み ${activeStats.cached.toLocaleString()} / ${activeStats.target.toLocaleString()}f）`
+        : activeStats.target > 0 && activeStats.cached >= activeStats.target
+          ? `元画質キャッシュ（${activeStats.target.toLocaleString()}f キャッシュ済）`
+          : `元画質キャッシュ（先読み ${activeStats.cached.toLocaleString()} / ${activeStats.target.toLocaleString()}f）`;
+
     return (
       <section className="video-stage" aria-label="動画プレビュー">
         <canvas
           ref={canvasRef}
           className="video-element"
-          style={{ display: showFastCanvas ? 'block' : 'none' }}
+          style={{ display: showCanvas ? 'block' : 'none' }}
         />
 
         {!useFrameFallback ? (
@@ -295,9 +327,9 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
             ref={videoRef}
             key={video.token}
             className="video-element"
-            style={{ display: showFastCanvas ? 'none' : 'block' }}
+            style={{ display: showCanvas ? 'none' : 'block' }}
             src={video.video_url}
-            preload="auto"
+            preload="metadata"
             playsInline
             onEnded={() => {
               onFrameSync(Math.max(0, video.total_frames - 1));
@@ -310,17 +342,19 @@ export const VideoStage = forwardRef<VideoStageHandle, VideoStageProps>(
         ) : (
           <img
             className="video-element"
-            style={{ display: showFastCanvas ? 'none' : 'block' }}
+            style={{ display: showCanvas ? 'none' : 'block' }}
             src={fallbackSrc}
             alt={`Frame ${currentFrame}`}
           />
         )}
 
-        {showFastCanvas ? (
-          <div className="stage-mode-badge fast mono">
-            {cacheStats.target > 0 && cacheStats.cached >= cacheStats.target
-              ? `256px モノクロ高速（${cacheStats.target.toLocaleString()}f キャッシュ済）`
-              : `256px モノクロ高速（先読み ${cacheStats.cached.toLocaleString()} / ${cacheStats.target.toLocaleString()}f）`}
+        {showCanvas ? (
+          <div
+            className={`stage-mode-badge mono ${
+              previewQuality === 'fast' ? 'fast' : ''
+            }`}
+          >
+            {badgeLabel}
           </div>
         ) : useFrameFallback ? (
           <div className="stage-mode-badge">

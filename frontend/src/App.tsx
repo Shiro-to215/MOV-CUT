@@ -404,7 +404,41 @@ export const App: React.FC = () => {
       if (isTextEditingTarget(e.target)) return;
       const st = keyStateRef.current;
       if (!st.video) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.metaKey || e.altKey) return;
+
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const magnitude = e.ctrlKey ? 20 : e.shiftKey ? 10 : 1;
+        const delta = (e.key === 'ArrowLeft' ? -1 : 1) * magnitude;
+
+        if (st.focusedHandle && st.selectedClipId) {
+          const target = st.clips.find((c) => c.id === st.selectedClipId);
+          if (target) {
+            setIsPlaying(false);
+            if (st.focusedHandle === 'in') {
+              const nextStart = Math.max(
+                0,
+                Math.min(target.endFrame, target.startFrame + delta)
+              );
+              st.seekFrameImmediate(nextStart);
+              st.handleUpdateClipRange(target.id, nextStart, target.endFrame);
+            } else {
+              const nextEnd = Math.min(
+                st.maxFrame,
+                Math.max(target.startFrame, target.endFrame + delta)
+              );
+              st.seekFrameImmediate(nextEnd);
+              st.handleUpdateClipRange(target.id, target.startFrame, nextEnd);
+            }
+            return;
+          }
+        }
+
+        st.stepFramesFast(delta);
+        return;
+      }
+
+      if (e.ctrlKey) return;
 
       if (e.key === ' ') {
         e.preventDefault();
@@ -431,36 +465,6 @@ export const App: React.FC = () => {
           st.handleSetOutFromPlayhead();
         }
         return;
-      }
-
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        e.preventDefault();
-        const delta = (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 10 : 1);
-
-        if (st.focusedHandle && st.selectedClipId) {
-          const target = st.clips.find((c) => c.id === st.selectedClipId);
-          if (target) {
-            setIsPlaying(false);
-            if (st.focusedHandle === 'in') {
-              const nextStart = Math.max(
-                0,
-                Math.min(target.endFrame, target.startFrame + delta)
-              );
-              st.seekFrameImmediate(nextStart);
-              st.handleUpdateClipRange(target.id, nextStart, target.endFrame);
-            } else {
-              const nextEnd = Math.min(
-                st.maxFrame,
-                Math.max(target.startFrame, target.endFrame + delta)
-              );
-              st.seekFrameImmediate(nextEnd);
-              st.handleUpdateClipRange(target.id, target.startFrame, nextEnd);
-            }
-            return;
-          }
-        }
-
-        st.stepFramesFast(delta);
       }
     };
 
