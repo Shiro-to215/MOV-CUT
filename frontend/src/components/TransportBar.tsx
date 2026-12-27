@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pause, Play, Plus } from 'lucide-react';
+import { Pause, Play, Plus, Redo2, Undo2 } from 'lucide-react';
 import { VideoInfo } from '../types/video';
 import {
   formatAbsoluteTime,
@@ -12,11 +12,12 @@ interface TransportBarProps {
   baseStartIso: string;
   currentFrame: number;
   isPlaying: boolean;
-  hasSelectedClip: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  isExporting: boolean;
   onTogglePlay: () => void;
-  onStepFrames: (delta: number) => void;
-  onSetInFromPlayhead: () => void;
-  onSetOutFromPlayhead: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
   onNewCrop: () => void;
 }
 
@@ -25,11 +26,12 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
   baseStartIso,
   currentFrame,
   isPlaying,
-  hasSelectedClip,
+  canUndo,
+  canRedo,
+  isExporting,
   onTogglePlay,
-  onStepFrames,
-  onSetInFromPlayhead,
-  onSetOutFromPlayhead,
+  onUndo,
+  onRedo,
   onNewCrop,
 }) => {
   const fps = video?.fps ?? 30;
@@ -65,25 +67,6 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
       <div className="transport-controls">
         <button
           type="button"
-          className="btn btn-step"
-          disabled={!video}
-          onClick={() => onStepFrames(-10)}
-          title="10フレーム戻る (Shift + ←)"
-        >
-          -10f
-        </button>
-        <button
-          type="button"
-          className="btn btn-step"
-          disabled={!video}
-          onClick={() => onStepFrames(-1)}
-          title="1フレーム戻る (←)"
-        >
-          -1f
-        </button>
-
-        <button
-          type="button"
           className="btn btn-icon"
           disabled={!video}
           onClick={onTogglePlay}
@@ -93,51 +76,35 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
           {isPlaying ? <Pause size={15} /> : <Play size={15} />}
         </button>
 
-        <button
-          type="button"
-          className="btn btn-step"
-          disabled={!video}
-          onClick={() => onStepFrames(1)}
-          title="1フレーム進む (→)"
-        >
-          +1f
-        </button>
-        <button
-          type="button"
-          className="btn btn-step"
-          disabled={!video}
-          onClick={() => onStepFrames(10)}
-          title="10フレーム進む (Shift + →)"
-        >
-          +10f
-        </button>
-
         <div className="transport-divider" />
 
         <button
           type="button"
-          className="btn btn-step btn-recessed"
-          disabled={!video || !hasSelectedClip}
-          onClick={onSetInFromPlayhead}
-          title="現在位置を選択クリップの開始位置に設定 (I)"
+          className="btn btn-icon"
+          disabled={!video || !canUndo || isExporting}
+          onClick={onUndo}
+          title="元に戻す (Ctrl+Z)"
+          aria-label="元に戻す"
         >
-          開始 I
+          <Undo2 size={15} />
         </button>
+
         <button
           type="button"
-          className="btn btn-step btn-recessed"
-          disabled={!video || !hasSelectedClip}
-          onClick={onSetOutFromPlayhead}
-          title="現在位置を選択クリップの終了位置に設定 (O)"
+          className="btn btn-icon"
+          disabled={!video || !canRedo || isExporting}
+          onClick={onRedo}
+          title="やり直す (Ctrl+Y)"
+          aria-label="やり直す"
         >
-          終了 O
+          <Redo2 size={15} />
         </button>
       </div>
 
       <button
         type="button"
         className="btn btn-primary"
-        disabled={!video}
+        disabled={!video || isExporting}
         onClick={onNewCrop}
       >
         <Plus size={15} strokeWidth={2} />

@@ -274,6 +274,18 @@ class MediaServer:
         with self._lock:
             return self._frame_caches.get(token)
 
+    def pause_all(self) -> None:
+        with self._lock:
+            caches = list(self._frame_caches.values())
+        for cache in caches:
+            cache.pause()
+
+    def resume_all(self) -> None:
+        with self._lock:
+            caches = list(self._frame_caches.values())
+        for cache in caches:
+            cache.resume()
+
     def stop(self) -> None:
         with self._lock:
             for cache in self._frame_caches.values():

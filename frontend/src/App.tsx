@@ -20,8 +20,15 @@ import {
   clampFrame,
   frameToSeconds,
   getAvailableWindowPresets,
-  getNextClipName,
+  normalizeClips,
 } from './utils/timecode';
+
+interface ClipSnapshot {
+  clips: Clip[];
+  selectedClipId: string | null;
+}
+
+const MAX_HISTORY = 100;
 
 function isTextEditingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -41,6 +48,8 @@ export const App: React.FC = () => {
   const [clips, setClips] = useState<Clip[]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [focusedHandle, setFocusedHandle] = useState<HandleFocus>(null);
+  const [undoStack, setUndoStack] = useState<ClipSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<ClipSnapshot[]>([]);
 
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -64,6 +73,33 @@ export const App: React.FC = () => {
     endFrame: number;
   } | null>(null);
   const rafHandleSyncRef = useRef<number | null>(null);
+
+  const clipsRef = useRef<Clip[]>(clips);
+  const selectedClipIdRef = useRef<string | null>(selectedClipId);
+  const undoStackRef = useRef<ClipSnapshot[]>(undoStack);
+  const redoStackRef = useRef<ClipSnapshot[]>(redoStack);
+  const isExportingRef = useRef<boolean>(false);
+
+  const dragBaselineRef = useRef<ClipSnapshot | null>(null);
+  const dragRecordedRef = useRef<boolean>(false);
+  const renameBaselineRef = useRef<ClipSnapshot | null>(null);
+  const renameRecordedRef = useRef<boolean>(false);
+  const keyHandleRecordedRef = useRef<boolean>(false);
+  const keyHandleResetTimerRef = useRef<number | null>(null);
+
+  clipsRef.current = clips;
+  selectedClipIdRef.current = selectedClipId;
+  undoStackRef.current = undoStack;
+  redoStackRef.current = redoStack;
+  isExportingRef.current = Boolean(exportState?.running);
+
+  const recordSnapshot = useCallback((snap: ClipSnapshot) => {
+    setUndoStack((prev) => {
+      const next = [...prev, snap];
+      return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+    });
+    setRedoStack([]);
+  }, []);
 
   const maxFrame = video ? Math.max(0, video.total_frames - 1) : 0;
   const fps = video?.fps ?? 30;
@@ -127,8 +163,21 @@ export const App: React.FC = () => {
       if (rafHandleSyncRef.current !== null) {
         cancelAnimationFrame(rafHandleSyncRef.current);
       }
+      if (keyHandleResetTimerRef.current !== null) {
+        window.clearTimeout(keyHandleResetTimerRef.current);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!focusedHandle) {
+      keyHandleRecordedRef.current = false;
+      if (keyHandleResetTimerRef.current !== null) {
+        window.clearTimeout(keyHandleResetTimerRef.current);
+        keyHandleResetTimerRef.current = null;
+      }
+    }
+  }, [focusedHandle]);
 
   const seekFrameImmediate = useCallback(
     (frame: number, delta?: number, isDragging?: boolean) => {
@@ -206,6 +255,13 @@ export const App: React.FC = () => {
       setClips([]);
       setSelectedClipId(null);
       setFocusedHandle(null);
+      setUndoStack([]);
+      setRedoStack([]);
+      dragBaselineRef.current = null;
+      dragRecordedRef.current = false;
+      renameBaselineRef.current = null;
+      renameRecordedRef.current = false;
+      keyHandleRecordedRef.current = false;
       currentFrameRef.current = 0;
       pendingFrameRef.current = 0;
       setCurrentFrame(0);
@@ -234,6 +290,12 @@ export const App: React.FC = () => {
     setBaseTimeSource('manual');
   }, []);
 
+  const handleResetBaseTime = useCallback(() => {
+    if (!video) return;
+    setBaseStartIso(video.start_time_iso);
+    setBaseTimeSource(video.start_time_source);
+  }, [video]);
+
   const handleSelectPreset = useCallback(
     (presetId: string) => {
       setSelectedPresetId(presetId);
@@ -253,36 +315,101 @@ export const App: React.FC = () => {
     [presets, durationSec, fps]
   );
 
+  const handleClipDragStart = useCallback(() => {
+    dragBaselineRef.current = {
+      clips: clipsRef.current,
+      selectedClipId: selectedClipIdRef.current,
+    };
+    dragRecordedRef.current = false;
+  }, []);
+
+  const handleClipDragEnd = useCallback(() => {
+    dragBaselineRef.current = null;
+    dragRecordedRef.current = false;
+  }, []);
+
   const handleUpdateClipRange = useCallback(
-    (clipId: string, startFrame: number, endFrame: number) => {
+    (
+      clipId: string,
+      startFrame: number,
+      endFrame: number,
+      recordMode: 'drag' | 'key' | 'immediate' = 'immediate'
+    ) => {
+      const currentClips = clipsRef.current;
+      const target = currentClips.find((c) => c.id === clipId);
+      if (!target) return;
+      const s = clampFrame(startFrame, maxFrame);
+      const e = Math.max(s, clampFrame(endFrame, maxFrame));
+      if (s === target.startFrame && e === target.endFrame) return;
+
+      if (recordMode === 'drag') {
+        if (!dragRecordedRef.current && dragBaselineRef.current) {
+          recordSnapshot(dragBaselineRef.current);
+          dragRecordedRef.current = true;
+        }
+      } else if (recordMode === 'key') {
+        if (!keyHandleRecordedRef.current) {
+          recordSnapshot({
+            clips: currentClips,
+            selectedClipId: selectedClipIdRef.current,
+          });
+          keyHandleRecordedRef.current = true;
+        }
+        if (keyHandleResetTimerRef.current !== null) {
+          window.clearTimeout(keyHandleResetTimerRef.current);
+        }
+        keyHandleResetTimerRef.current = window.setTimeout(() => {
+          keyHandleResetTimerRef.current = null;
+          keyHandleRecordedRef.current = false;
+        }, 450);
+      } else {
+        recordSnapshot({
+          clips: currentClips,
+          selectedClipId: selectedClipIdRef.current,
+        });
+      }
+
       setClips((prev) =>
-        prev.map((c) => {
-          if (c.id !== clipId) return c;
-          const s = clampFrame(startFrame, maxFrame);
-          const e = Math.max(s, clampFrame(endFrame, maxFrame));
-          return { ...c, startFrame: s, endFrame: e };
-        })
+        normalizeClips(
+          prev.map((c) =>
+            c.id === clipId ? { ...c, startFrame: s, endFrame: e } : c
+          )
+        )
       );
     },
-    [maxFrame]
+    [maxFrame, recordSnapshot]
   );
 
   const handleNewCrop = useCallback(() => {
-    if (!video) return;
+    if (!video || isExportingRef.current) return;
     setIsPlaying(false);
     const defaultSpan = Math.max(1, Math.round(fps * 3));
     const startFrame = clampFrame(currentFrameRef.current, maxFrame);
     const endFrame = Math.min(maxFrame, startFrame + defaultSpan - 1);
     const newClip: Clip = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      name: getNextClipName(clips),
+      name: '',
       startFrame,
       endFrame,
+      isCustomName: false,
     };
-    setClips((prev) => [...prev, newClip]);
+    recordSnapshot({
+      clips: clipsRef.current,
+      selectedClipId: selectedClipIdRef.current,
+    });
+    setClips((prev) => normalizeClips([...prev, newClip]));
     setSelectedClipId(newClip.id);
     setFocusedHandle(null);
-  }, [video, fps, maxFrame, clips]);
+
+    if (presets.some((p) => p.id === '5s')) {
+      const startSec = frameToSeconds(startFrame, fps);
+      setSelectedPresetId('5s');
+      setViewportStartSec(Math.max(0, Math.min(durationSec - 5, startSec - 1.0)));
+    } else {
+      setSelectedPresetId('full');
+      setViewportStartSec(0);
+    }
+  }, [video, fps, maxFrame, presets, durationSec, recordSnapshot]);
 
   const handleSelectClip = useCallback(
     (clipId: string) => {
@@ -297,49 +424,146 @@ export const App: React.FC = () => {
     [clips, seekFrame]
   );
 
-  const handleRenameClip = useCallback((clipId: string, name: string) => {
+  const handleRenameClipStart = useCallback(() => {
+    renameBaselineRef.current = {
+      clips: clipsRef.current,
+      selectedClipId: selectedClipIdRef.current,
+    };
+    renameRecordedRef.current = false;
+  }, []);
+
+  const handleRenameClipEnd = useCallback(() => {
+    renameBaselineRef.current = null;
+    renameRecordedRef.current = false;
+  }, []);
+
+  const handleRenameClip = useCallback(
+    (clipId: string, name: string) => {
+      if (!renameRecordedRef.current && renameBaselineRef.current) {
+        recordSnapshot(renameBaselineRef.current);
+        renameRecordedRef.current = true;
+      }
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId ? { ...c, name, isCustomName: true } : c
+        )
+      );
+    },
+    [recordSnapshot]
+  );
+
+  const handleResetClipName = useCallback((clipId: string) => {
     setClips((prev) =>
-      prev.map((c) => (c.id === clipId ? { ...c, name } : c))
+      normalizeClips(
+        prev.map((c) =>
+          c.id === clipId ? { ...c, isCustomName: false } : c
+        )
+      )
     );
   }, []);
 
   const handleDeleteClip = useCallback(
     (clipId: string) => {
-      setClips((prev) => {
-        const next = prev.filter((c) => c.id !== clipId);
-        if (selectedClipId === clipId) {
-          setSelectedClipId(next[0]?.id ?? null);
-          setFocusedHandle(null);
-        }
-        return next;
+      if (isExportingRef.current) return;
+      const currentClips = clipsRef.current;
+      if (!currentClips.some((c) => c.id === clipId)) return;
+      recordSnapshot({
+        clips: currentClips,
+        selectedClipId: selectedClipIdRef.current,
       });
+      const next = normalizeClips(currentClips.filter((c) => c.id !== clipId));
+      setClips(next);
+      if (selectedClipIdRef.current === clipId) {
+        setSelectedClipId(next[0]?.id ?? null);
+        setFocusedHandle(null);
+      }
     },
-    [selectedClipId]
+    [recordSnapshot]
   );
 
   const handleSetInFromPlayhead = useCallback(() => {
-    if (!selectedClipId) return;
+    if (!selectedClipId || isExportingRef.current) return;
     const frame = currentFrameRef.current;
+    const currentClips = clipsRef.current;
+    const target = currentClips.find((c) => c.id === selectedClipId);
+    if (!target) return;
+    const nextStart = Math.min(frame, target.endFrame);
+    if (nextStart === target.startFrame) return;
+    recordSnapshot({
+      clips: currentClips,
+      selectedClipId: selectedClipIdRef.current,
+    });
     setClips((prev) =>
-      prev.map((c) => {
-        if (c.id !== selectedClipId) return c;
-        const nextStart = Math.min(frame, c.endFrame);
-        return { ...c, startFrame: nextStart };
-      })
+      normalizeClips(
+        prev.map((c) =>
+          c.id === selectedClipId ? { ...c, startFrame: nextStart } : c
+        )
+      )
     );
-  }, [selectedClipId]);
+  }, [selectedClipId, recordSnapshot]);
 
   const handleSetOutFromPlayhead = useCallback(() => {
-    if (!selectedClipId) return;
+    if (!selectedClipId || isExportingRef.current) return;
     const frame = currentFrameRef.current;
+    const currentClips = clipsRef.current;
+    const target = currentClips.find((c) => c.id === selectedClipId);
+    if (!target) return;
+    const nextEnd = Math.max(frame, target.startFrame);
+    if (nextEnd === target.endFrame) return;
+    recordSnapshot({
+      clips: currentClips,
+      selectedClipId: selectedClipIdRef.current,
+    });
     setClips((prev) =>
-      prev.map((c) => {
-        if (c.id !== selectedClipId) return c;
-        const nextEnd = Math.max(frame, c.startFrame);
-        return { ...c, endFrame: nextEnd };
-      })
+      normalizeClips(
+        prev.map((c) =>
+          c.id === selectedClipId ? { ...c, endFrame: nextEnd } : c
+        )
+      )
     );
-  }, [selectedClipId]);
+  }, [selectedClipId, recordSnapshot]);
+
+  const handleUndo = useCallback(() => {
+    if (isExportingRef.current) return;
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const targetSnap = stack[stack.length - 1];
+    const currentSnap: ClipSnapshot = {
+      clips: clipsRef.current,
+      selectedClipId: selectedClipIdRef.current,
+    };
+    const existingIds = new Set(currentSnap.clips.map((c) => c.id));
+    const restoredClip = targetSnap.clips.find((c) => !existingIds.has(c.id));
+    const nextSelected = restoredClip
+      ? restoredClip.id
+      : targetSnap.selectedClipId;
+
+    setUndoStack(stack.slice(0, -1));
+    setRedoStack((prev) => [...prev, currentSnap]);
+    setClips(targetSnap.clips);
+    setSelectedClipId(nextSelected);
+    setFocusedHandle(null);
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    if (isExportingRef.current) return;
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const targetSnap = stack[stack.length - 1];
+    const currentSnap: ClipSnapshot = {
+      clips: clipsRef.current,
+      selectedClipId: selectedClipIdRef.current,
+    };
+
+    setRedoStack(stack.slice(0, -1));
+    setUndoStack((prev) => {
+      const next = [...prev, currentSnap];
+      return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+    });
+    setClips(targetSnap.clips);
+    setSelectedClipId(targetSnap.selectedClipId);
+    setFocusedHandle(null);
+  }, []);
 
   const handleExportAll = useCallback(async () => {
     if (!video || clips.length === 0 || !outputDir) return;
@@ -355,6 +579,13 @@ export const App: React.FC = () => {
         fps_str: video.fps_str,
         has_audio: video.has_audio,
         base_start_iso: baseStartIso,
+        color_info: {
+          pix_fmt: video.pix_fmt ?? '',
+          color_range: video.color_range ?? '',
+          color_space: video.color_space ?? '',
+          color_primaries: video.color_primaries ?? '',
+          color_transfer: video.color_transfer ?? '',
+        },
         clips: clips.map((c) => ({
           id: c.id,
           name: c.name.trim() || '1',
@@ -408,6 +639,8 @@ export const App: React.FC = () => {
     handleSetInFromPlayhead,
     handleSetOutFromPlayhead,
     handleUpdateClipRange,
+    handleUndo,
+    handleRedo,
     seekFrameImmediate,
     stepFramesFast,
   });
@@ -420,6 +653,8 @@ export const App: React.FC = () => {
     handleSetInFromPlayhead,
     handleSetOutFromPlayhead,
     handleUpdateClipRange,
+    handleUndo,
+    handleRedo,
     seekFrameImmediate,
     stepFramesFast,
   };
@@ -471,7 +706,8 @@ export const App: React.FC = () => {
                   keyStateRef.current.handleUpdateClipRange(
                     p.clipId,
                     p.startFrame,
-                    p.endFrame
+                    p.endFrame,
+                    'key'
                   );
                 }
               });
@@ -484,7 +720,24 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (e.ctrlKey) return;
+      if (e.ctrlKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            st.handleRedo();
+          } else {
+            st.handleUndo();
+          }
+          return;
+        }
+        if (lower === 'y') {
+          e.preventDefault();
+          st.handleRedo();
+          return;
+        }
+        return;
+      }
 
       if (e.key === ' ') {
         e.preventDefault();
@@ -543,6 +796,7 @@ export const App: React.FC = () => {
         onSelectVideo={handleSelectVideo}
         onSelectOutputFolder={handleSelectOutputFolder}
         onUpdateBaseTime={handleUpdateBaseTime}
+        onResetBaseTime={handleResetBaseTime}
       />
 
       <main className="workspace-grid">
@@ -564,11 +818,12 @@ export const App: React.FC = () => {
             baseStartIso={baseStartIso}
             currentFrame={currentFrame}
             isPlaying={isPlaying}
-            hasSelectedClip={Boolean(selectedClipId)}
+            canUndo={undoStack.length > 0}
+            canRedo={redoStack.length > 0}
+            isExporting={Boolean(exportState?.running)}
             onTogglePlay={handleTogglePlay}
-            onStepFrames={stepFramesFast}
-            onSetInFromPlayhead={handleSetInFromPlayhead}
-            onSetOutFromPlayhead={handleSetOutFromPlayhead}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             onNewCrop={handleNewCrop}
           />
 
@@ -590,6 +845,8 @@ export const App: React.FC = () => {
             onSelectClip={handleSelectClip}
             onFocusHandle={setFocusedHandle}
             onUpdateClipRange={handleUpdateClipRange}
+            onClipDragStart={handleClipDragStart}
+            onClipDragEnd={handleClipDragEnd}
           />
         </div>
 
@@ -602,6 +859,9 @@ export const App: React.FC = () => {
           exportState={effectiveExportState}
           onSelectClip={handleSelectClip}
           onRenameClip={handleRenameClip}
+          onRenameClipStart={handleRenameClipStart}
+          onRenameClipEnd={handleRenameClipEnd}
+          onResetClipName={handleResetClipName}
           onDeleteClip={handleDeleteClip}
           onExportAll={handleExportAll}
           onOpenOutputFolder={handleOpenOutputFolder}

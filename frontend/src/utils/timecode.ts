@@ -19,6 +19,17 @@ export function clampFrame(frame: number, maxFrame: number): number {
   return Math.max(0, Math.min(maxFrame, Math.round(frame)));
 }
 
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
+}
+
 export function formatRelativeTime(
   seconds: number,
   forceHours = false
@@ -166,4 +177,18 @@ export function getNextClipName(clips: Clip[]): string {
     }
   }
   return String(maxNum + 1);
+}
+
+/**
+ * Sort clips chronologically by startFrame (tie-break endFrame) and assign
+ * overall chronological index names ("1", "2", "3", ...) to auto-named clips
+ * while preserving manually renamed clips.
+ */
+export function normalizeClips(clips: Clip[]): Clip[] {
+  const sorted = [...clips].sort(
+    (a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame
+  );
+  return sorted.map((clip, idx) =>
+    clip.isCustomName ? clip : { ...clip, name: String(idx + 1) }
+  );
 }

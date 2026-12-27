@@ -16,6 +16,9 @@ interface ClipSidebarProps {
   exportState: ExportProgressState | null;
   onSelectClip: (clipId: string) => void;
   onRenameClip: (clipId: string, name: string) => void;
+  onRenameClipStart?: () => void;
+  onRenameClipEnd?: () => void;
+  onResetClipName?: (clipId: string) => void;
   onDeleteClip: (clipId: string) => void;
   onExportAll: () => void;
   onOpenOutputFolder: () => void;
@@ -30,6 +33,9 @@ export const ClipSidebar: React.FC<ClipSidebarProps> = React.memo(({
   exportState,
   onSelectClip,
   onRenameClip,
+  onRenameClipStart,
+  onRenameClipEnd,
+  onResetClipName,
   onDeleteClip,
   onExportAll,
   onOpenOutputFolder,
@@ -39,13 +45,21 @@ export const ClipSidebar: React.FC<ClipSidebarProps> = React.memo(({
 
   const totalClips = exportState?.total ?? 0;
   const completedClips = exportState?.completed ?? 0;
-  const currentFrac = exportState?.current_progress ?? 0;
+  const resultsList = Object.values(exportState?.results ?? {});
   const overallPct =
     totalClips > 0
       ? Math.min(
           100,
           Math.round(
-            ((completedClips + (isExporting ? currentFrac : 0)) / totalClips) *
+            (resultsList.reduce(
+              (acc, r) =>
+                acc +
+                (r.status === 'done' || r.status === 'error'
+                  ? 1
+                  : r.progress ?? 0),
+              0
+            ) /
+              totalClips) *
               100
           )
         )
@@ -93,11 +107,13 @@ export const ClipSidebar: React.FC<ClipSidebarProps> = React.memo(({
                     disabled={isExporting}
                     aria-label="クリップ名"
                     onClick={(e) => e.stopPropagation()}
+                    onFocus={() => onRenameClipStart?.()}
                     onChange={(e) => onRenameClip(clip.id, e.target.value)}
                     onBlur={(e) => {
                       if (!e.target.value.trim()) {
-                        onRenameClip(clip.id, '1');
+                        onResetClipName?.(clip.id);
                       }
+                      onRenameClipEnd?.();
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === 'Escape') {

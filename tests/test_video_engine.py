@@ -176,6 +176,24 @@ class VideoEngineTest(unittest.TestCase):
             meta1 = _ffprobe_inspect(res1["output_path"])
             self.assertEqual(int(meta1["streams"][0]["nb_read_frames"]), 120)
             self.assertEqual(meta1["streams"][0]["r_frame_rate"], "60/1")
+            _, ffprobe_path = ensure_ffmpeg_paths()
+            a_info = subprocess.check_output(
+                [
+                    ffprobe_path,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=codec_name,start_time",
+                    "-of",
+                    "csv=p=0",
+                    res1["output_path"],
+                ],
+                text=True,
+            ).strip()
+            self.assertTrue(a_info.startswith("flac,"), f"Unexpected audio info: {a_info}")
+            self.assertAlmostEqual(float(a_info.split(",")[1]), 0.0, places=5)
             ct1 = parse_iso_datetime(meta1["format"]["tags"]["creation_time"])
             expected1 = datetime(2026, 12, 17, 5, 0, 2, 0, tzinfo=timezone.utc)
             self.assertIsNotNone(ct1)
@@ -427,6 +445,12 @@ class VideoEngineTest(unittest.TestCase):
                 # Backward flip outside active dir DOES switch epoch cleanly
                 cache.request_fine(144, direction=-1)
                 self.assertEqual(cache._fine_epoch, fine_epoch_before + 1)  # noqa: SLF001
+
+                # Verify pause() and resume() toggle cleanly
+                cache.pause()
+                self.assertTrue(cache._paused)  # noqa: SLF001
+                cache.resume()
+                self.assertFalse(cache._paused)  # noqa: SLF001
             finally:
                 cache.close()
 

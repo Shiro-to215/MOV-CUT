@@ -10,6 +10,11 @@ export interface VideoInfo {
   total_frames: number;
   has_audio: boolean;
   codec_name: string;
+  pix_fmt?: string;
+  color_range?: string;
+  color_space?: string;
+  color_primaries?: string;
+  color_transfer?: string;
   start_time_iso: string;
   start_time_source: 'metadata' | 'mtime' | 'manual';
   token: string;
@@ -42,6 +47,7 @@ export interface Clip {
   name: string;
   startFrame: number;
   endFrame: number;
+  isCustomName?: boolean;
 }
 
 export type HandleFocus = 'in' | 'out' | null;
@@ -87,6 +93,7 @@ export interface PyWebViewApi {
     fps_str: string;
     has_audio: boolean;
     base_start_iso: string;
+    color_info?: Record<string, string>;
     clips: Array<{
       id: string;
       name: string;

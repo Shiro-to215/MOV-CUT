@@ -207,6 +207,7 @@ class FrameCache:
 
         self._generation: int = 0
         self._stop_flag: bool = False
+        self._paused: bool = False
 
         # Motion state
         self._target_center: int = 0
@@ -313,6 +314,7 @@ class FrameCache:
 
             self._generation += 1
             self._stop_flag = False
+            self._paused = False
             self._target_center = 0
             self._direction = 1
             self._stride = 1
@@ -406,6 +408,24 @@ class FrameCache:
         with self._proc_lock:
             proc = self._fine_proc
         self._kill_proc_ref(proc)
+
+    def pause(self) -> None:
+        """Temporarily pause background decoders without dropping cached RAM frames."""
+        with self._lock:
+            self._paused = True
+            self._scrub_epoch += 1
+            self._fine_epoch += 1
+        self._kill_scrub_proc()
+        self._kill_fine_proc()
+
+    def resume(self) -> None:
+        """Resume background decoders after pause()."""
+        with self._lock:
+            if not self._paused:
+                return
+            self._paused = False
+        self._scrub_wake.set()
+        self._fine_wake.set()
 
     def close(self) -> None:
         """Stop all lanes, terminate ffmpeg processes, close subscribers, clear RAM."""
@@ -978,6 +998,7 @@ class FrameCache:
                     with self._lock:
                         if (
                             self._stop_flag
+                            or self._paused
                             or self._generation != gen
                             or self._scrub_epoch != my_epoch
                         ):
@@ -1069,29 +1090,33 @@ class FrameCache:
             with self._lock:
                 if self._stop_flag or self._file_path is None:
                     return
-                gen = self._generation
-                my_epoch = self._scrub_epoch
-                center = self._target_center
-                direction = self._direction
-                file_path = self._file_path
-                hw_mode = self._hw_mode
-
-                if direction >= 0:
-                    start = self._find_next_forward_start_locked(center)
-                    max_out: int | None = None
-                    stream_dir = 1
+                if self._paused:
+                    paused = True
                 else:
-                    rev = self._find_reverse_chunk_locked(center)
-                    if rev is not None:
-                        start, max_out = rev
-                        stream_dir = -1
-                    else:
-                        start = self._find_next_forward_start_locked(center)
-                        max_out = None
-                        stream_dir = 1
+                    paused = False
+                    gen = self._generation
+                    my_epoch = self._scrub_epoch
+                    center = self._target_center
+                    direction = self._direction
+                    file_path = self._file_path
+                    hw_mode = self._hw_mode
 
-            if start is None:
-                self._scrub_wake.wait(timeout=0.5)
+                    if direction >= 0:
+                        start = self._find_next_forward_start_locked(center)
+                        max_out: int | None = None
+                        stream_dir = 1
+                    else:
+                        rev = self._find_reverse_chunk_locked(center)
+                        if rev is not None:
+                            start, max_out = rev
+                            stream_dir = -1
+                        else:
+                            start = self._find_next_forward_start_locked(center)
+                            max_out = None
+                            stream_dir = 1
+
+            if paused or start is None:
+                self._scrub_wake.wait(timeout=0.3)
                 self._scrub_wake.clear()
                 continue
 
@@ -1230,7 +1255,15 @@ class FrameCache:
                     with self._lock:
                         if self._stop_flag or self._generation != gen:
                             return
+                        paused = self._paused
                         recent_motion = (time.monotonic() - self._last_motion_at) < 0.5
+                    while paused:
+                        if self._stop_event.wait(0.2):
+                            return
+                        with self._lock:
+                            if self._stop_flag or self._generation != gen:
+                                return
+                            paused = self._paused
                     if recent_motion:
                         if self._stop_event.wait(0.04):
                             return
@@ -1468,7 +1501,8 @@ class FrameCache:
                 with self._lock:
                     if self._stop_flag or self._file_path is None:
                         return
-                    target = self._fine_target
+                    paused = self._paused
+                    target = None if paused else self._fine_target
                     if target is None:
                         gen = self._generation
                         file_path = self._file_path
@@ -1483,8 +1517,8 @@ class FrameCache:
                         total = self._total_frames
                         out_w, out_h = self._scaled_dims_locked()
 
-                if target is None:
-                    self._fine_wake.wait(timeout=0.5)
+                if paused or target is None:
+                    self._fine_wake.wait(timeout=0.3)
                     self._fine_wake.clear()
                     continue
 

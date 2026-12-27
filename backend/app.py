@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import json
 import os
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,11 @@ import webview
 
 from backend.ffmpeg_locator import ensure_ffmpeg_paths
 from backend.media_server import MediaServer
-from backend.video_engine import export_clip, probe_video
+from backend.video_engine import (
+    export_clip,
+    probe_video,
+    resolve_unique_output_path,
+)
 
 
 class Api:
@@ -170,28 +177,68 @@ class Api:
         fps_str = payload.get("fps_str")
         has_audio = bool(payload.get("has_audio", False))
         base_start_iso = str(payload["base_start_iso"])
+        color_info = payload.get("color_info")
+        if not isinstance(color_info, dict):
+            color_info = None
         clips = list(payload.get("clips") or [])
 
+        # Pause preview prefetchers so export gets full disk & CPU bandwidth
+        self._media_server.pause_all()
         try:
+            reserved: set[str] = set()
+            jobs: list[tuple[int, dict[str, Any], str]] = []
             for idx, clip in enumerate(clips):
+                out_path = resolve_unique_output_path(
+                    output_dir,
+                    str(clip.get("name") or f"{idx + 1}"),
+                    reserved=reserved,
+                )
+                jobs.append((idx, clip, out_path))
+
+            workers = min(4, max(1, len(jobs)))
+            ff_threads = max(2, (os.cpu_count() or 8) // workers)
+            last_emit_at = [0.0]
+
+            def compute_overall_progress() -> float:
+                if not jobs:
+                    return 1.0
+                total_p = 0.0
+                for r in self._export_state["results"].values():
+                    if r.get("status") in ("done", "error"):
+                        total_p += 1.0
+                    else:
+                        total_p += float(r.get("progress") or 0.0)
+                return min(1.0, total_p / len(jobs))
+
+            def run_one(job: tuple[int, dict[str, Any], str]) -> None:
+                idx, clip, out_path = job
                 clip_id = str(clip["id"])
                 with self._export_lock:
                     self._export_state["current_clip_id"] = clip_id
-                    self._export_state["current_progress"] = 0.0
                     self._export_state["results"][clip_id] = {
                         "status": "exporting",
                         "progress": 0.0,
                     }
+                    self._export_state["current_progress"] = compute_overall_progress()
                 self._emit_progress()
 
                 def on_prog(frac: float, cid: str = clip_id) -> None:
+                    should_emit = False
+                    now = time.monotonic()
                     with self._export_lock:
-                        self._export_state["current_progress"] = frac
+                        prev_p = float(
+                            self._export_state["results"].get(cid, {}).get("progress") or 0.0
+                        )
                         self._export_state["results"][cid] = {
                             "status": "exporting",
                             "progress": frac,
                         }
-                    self._emit_progress()
+                        self._export_state["current_progress"] = compute_overall_progress()
+                        if frac >= 1.0 or abs(frac - prev_p) >= 0.03 or now - last_emit_at[0] >= 0.15:
+                            last_emit_at[0] = now
+                            should_emit = True
+                    if should_emit:
+                        self._emit_progress()
 
                 try:
                     res = export_clip(
@@ -204,6 +251,9 @@ class Api:
                         base_start_iso=base_start_iso,
                         has_audio=has_audio,
                         fps_str=str(fps_str) if fps_str else None,
+                        color_info=color_info,
+                        threads=ff_threads,
+                        output_path=out_path,
                         on_progress=on_prog,
                     )
                     with self._export_lock:
@@ -213,6 +263,7 @@ class Api:
                             "progress": 1.0,
                             **res,
                         }
+                        self._export_state["current_progress"] = compute_overall_progress()
                 except Exception as clip_exc:
                     with self._export_lock:
                         self._export_state["completed"] += 1
@@ -220,11 +271,18 @@ class Api:
                             "status": "error",
                             "error": str(clip_exc),
                         }
+                        self._export_state["current_progress"] = compute_overall_progress()
                 self._emit_progress()
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_one, job) for job in jobs]
+                for fut in as_completed(futures):
+                    fut.result()
         except Exception as exc:
             with self._export_lock:
                 self._export_state["error"] = str(exc)
         finally:
+            self._media_server.resume_all()
             with self._export_lock:
                 self._export_state["running"] = False
                 self._export_state["current_clip_id"] = None
@@ -246,7 +304,85 @@ def _resolve_frontend_entry() -> str:
     return str(dist_index)
 
 
+def _set_windows_app_id(app_id: str = "MOVCUT.VideoCutter.1") -> None:
+    """Assign a dedicated Windows AppUserModelID so the taskbar separates MOV-CUT from pythonw."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
+def _apply_windows_window_icons(
+    window: webview.Window, icon_path: Path
+) -> list[int]:
+    """Explicitly apply crisp 48x48 and 24x24 icons to the native WinForms HWND."""
+    if os.name != "nt" or not icon_path.is_file():
+        return []
+    handles: list[int] = []
+    try:
+        native = getattr(window, "native", None)
+        if native is None:
+            return []
+        hwnd = int(native.Handle.ToInt64())
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        image_icon = 1
+        lr_loadfromfile = 0x0010
+        wm_seticon = 0x0080
+        icon_small = 0
+        icon_big = 1
+
+        hicon_big = user32.LoadImageW(
+            None, str(icon_path), image_icon, 48, 48, lr_loadfromfile
+        )
+        if hicon_big:
+            handles.append(int(hicon_big))
+            user32.SendMessageW(hwnd, wm_seticon, icon_big, hicon_big)
+
+        hicon_small = user32.LoadImageW(
+            None, str(icon_path), image_icon, 24, 24, lr_loadfromfile
+        )
+        if hicon_small:
+            handles.append(int(hicon_small))
+            user32.SendMessageW(hwnd, wm_seticon, icon_small, hicon_small)
+    except Exception:
+        pass
+    return handles
+
+
+def _destroy_windows_icons(handles: list[int]) -> None:
+    if os.name != "nt" or not handles:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+        for h in handles:
+            if h:
+                user32.DestroyIcon(h)
+    except Exception:
+        pass
+
+
 def launch() -> None:
+    _set_windows_app_id()
     ensure_ffmpeg_paths()
     media_server = MediaServer()
     media_server.start()
@@ -265,10 +401,17 @@ def launch() -> None:
     )
     api.attach_window(window)
     icon_path = Path(__file__).resolve().parent.parent / "assets" / "mov-cut.ico"
+    icon_handles: list[int] = []
+
+    def _on_shown() -> None:
+        icon_handles.extend(_apply_windows_window_icons(window, icon_path))
+
+    window.events.shown += _on_shown
     try:
         webview.start(
             debug=bool(os.environ.get("MOV_CUT_DEBUG")),
             icon=str(icon_path) if icon_path.is_file() else None,
         )
     finally:
+        _destroy_windows_icons(icon_handles)
         media_server.stop()

@@ -194,6 +194,11 @@ def probe_video(file_path: str) -> dict:
         start_dt = datetime.fromtimestamp(mtime).astimezone()
         start_time_source = "mtime"
 
+    pix_fmt = str(video_stream.get("pix_fmt") or "")
+    color_range = str(video_stream.get("color_range") or "")
+    if not color_range and pix_fmt.startswith("yuvj"):
+        color_range = "pc"
+
     return {
         "file_path": str(path.resolve()),
         "file_name": path.name,
@@ -206,12 +211,19 @@ def probe_video(file_path: str) -> dict:
         "total_frames": total_frames,
         "has_audio": has_audio,
         "codec_name": str(video_stream.get("codec_name") or ""),
+        "pix_fmt": pix_fmt,
+        "color_range": color_range,
+        "color_space": str(video_stream.get("color_space") or ""),
+        "color_primaries": str(video_stream.get("color_primaries") or ""),
+        "color_transfer": str(video_stream.get("color_transfer") or ""),
         "start_time_iso": format_iso_local_ms(start_dt),
         "start_time_source": start_time_source,
     }
 
 
-def resolve_unique_output_path(output_dir: str, clip_name: str) -> str:
+def resolve_unique_output_path(
+    output_dir: str, clip_name: str, reserved: set[str] | None = None
+) -> str:
     """Sanitize clip_name and return a non-colliding .mp4 path in output_dir."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -224,13 +236,19 @@ def resolve_unique_output_path(output_dir: str, clip_name: str) -> str:
         stem = "clip"
 
     candidate = out_dir / f"{stem}.mp4"
-    if not candidate.exists():
+    key = str(candidate).lower()
+    if not candidate.exists() and (reserved is None or key not in reserved):
+        if reserved is not None:
+            reserved.add(key)
         return str(candidate)
 
     suffix = 1
     while True:
         candidate = out_dir / f"{stem}_{suffix}.mp4"
-        if not candidate.exists():
+        key = str(candidate).lower()
+        if not candidate.exists() and (reserved is None or key not in reserved):
+            if reserved is not None:
+                reserved.add(key)
             return str(candidate)
         suffix += 1
 
@@ -245,9 +263,12 @@ def export_clip(
     base_start_iso: str,
     has_audio: bool,
     fps_str: str | None = None,
+    color_info: dict[str, str] | None = None,
+    threads: int | None = None,
+    output_path: str | None = None,
     on_progress: Callable[[float], None] | None = None,
 ) -> dict:
-    """Export an exact frame range [start_frame, end_frame] with shifted timestamp metadata."""
+    """Export an exact frame range [start_frame, end_frame] with lab-grade precision."""
     if start_frame < 0 or end_frame < start_frame:
         raise ValueError(
             f"無効なフレーム範囲です: start_frame={start_frame}, end_frame={end_frame}"
@@ -256,29 +277,48 @@ def export_clip(
         raise ValueError(f"無効なFPSです: {fps}")
 
     ffmpeg_path, _ = ensure_ffmpeg_paths()
-    output_path = resolve_unique_output_path(output_dir, clip_name)
+    final_output_path = output_path or resolve_unique_output_path(output_dir, clip_name)
 
     frame_count = end_frame - start_frame + 1
-    start_sec = start_frame / fps
-    duration_sec = frame_count / fps
-    rate_arg = fps_str or f"{fps:.6f}"
+    rate_frac = Fraction(fps_str) if fps_str else Fraction(fps).limit_denominator(1_000_000)
+    if rate_frac <= 0:
+        rate_frac = Fraction(fps).limit_denominator(1_000_000)
+    rate_arg = f"{rate_frac.numerator}/{rate_frac.denominator}"
+
+    start_frac = Fraction(start_frame, 1) / rate_frac
+    dur_frac = Fraction(frame_count, 1) / rate_frac
+    start_sec = float(start_frac)
+    duration_sec = float(dur_frac)
 
     utc_creation_time, local_creation_date = compute_shifted_timestamp(
         base_start_iso, start_sec
     )
 
-    cmd = [
-        ffmpeg_path,
-        "-y",
-        "-ss",
-        f"{start_sec:.6f}",
-        "-i",
-        input_path,
-        "-map",
-        "0:v:0",
-    ]
+    # 2-stage hybrid seek: fast coarse seek 2s before target, then exact decoded trim
+    cmd = [ffmpeg_path, "-y"]
+    if start_sec > 2.5:
+        coarse_sec = start_sec - 2.0
+        fine_sec = 2.0
+        cmd.extend(["-ss", f"{coarse_sec:.6f}", "-i", input_path, "-ss", f"{fine_sec:.6f}"])
+    else:
+        cmd.extend(["-i", input_path])
+        if start_frame > 0:
+            cmd.extend(["-ss", f"{start_sec:.6f}"])
+
+    cmd.extend(["-map", "0:v:0"])
     if has_audio:
         cmd.extend(["-map", "0:a:0?"])
+
+    c_info = color_info or {}
+    c_pix = str(c_info.get("pix_fmt") or "")
+    c_range = str(c_info.get("color_range") or "")
+    c_space = str(c_info.get("color_space") or "")
+    c_prim = str(c_info.get("color_primaries") or "")
+    c_trc = str(c_info.get("color_transfer") or "")
+
+    is_full_range = c_range == "pc" or c_pix.startswith("yuvj")
+    if is_full_range:
+        cmd.extend(["-vf", "scale=in_range=full:out_range=full"])
 
     cmd.extend(
         [
@@ -287,7 +327,7 @@ def export_clip(
             "-crf",
             "15",
             "-preset",
-            "medium",
+            "veryfast",
             "-pix_fmt",
             "yuv420p",
             "-fps_mode",
@@ -298,16 +338,29 @@ def export_clip(
             str(frame_count),
         ]
     )
+    if threads is not None and threads > 0:
+        cmd.extend(["-threads", str(int(threads))])
+
+    if is_full_range:
+        cmd.extend(["-color_range", "pc"])
+    elif c_range == "tv":
+        cmd.extend(["-color_range", "tv"])
+    if c_space and c_space != "unknown":
+        cmd.extend(["-colorspace", c_space])
+    if c_prim and c_prim != "unknown":
+        cmd.extend(["-color_primaries", c_prim])
+    if c_trc and c_trc != "unknown":
+        cmd.extend(["-color_trc", c_trc])
 
     if has_audio:
         cmd.extend(
             [
                 "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                "flac",
                 "-af",
-                f"atrim=0:{duration_sec:.6f},asetpts=PTS-STARTPTS",
+                "asetpts=PTS-STARTPTS",
+                "-t",
+                f"{duration_sec:.6f}",
             ]
         )
 
@@ -328,7 +381,7 @@ def export_clip(
     if has_audio:
         cmd.extend(["-metadata:s:a:0", f"creation_time={utc_creation_time}"])
 
-    cmd.extend(["-progress", "pipe:1", "-nostats", "-loglevel", "error", output_path])
+    cmd.extend(["-progress", "pipe:1", "-nostats", "-loglevel", "error", final_output_path])
 
     with subprocess.Popen(
         cmd,
@@ -365,8 +418,8 @@ def export_clip(
 
     return {
         "ok": True,
-        "output_path": output_path,
-        "output_name": Path(output_path).name,
+        "output_path": final_output_path,
+        "output_name": Path(final_output_path).name,
         "frame_count": frame_count,
         "creation_time": utc_creation_time,
         "creation_date_local": local_creation_date,

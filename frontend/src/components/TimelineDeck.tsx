@@ -27,8 +27,11 @@ interface TimelineDeckProps {
   onUpdateClipRange: (
     clipId: string,
     startFrame: number,
-    endFrame: number
+    endFrame: number,
+    recordMode?: 'drag' | 'key' | 'immediate'
   ) => void;
+  onClipDragStart?: () => void;
+  onClipDragEnd?: () => void;
 }
 
 type DragMode =
@@ -64,6 +67,8 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
   onSelectClip,
   onFocusHandle,
   onUpdateClipRange,
+  onClipDragStart,
+  onClipDragEnd,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const overviewRef = useRef<HTMLDivElement | null>(null);
@@ -127,11 +132,11 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
 
     if (mode.kind === 'in') {
       const nextStart = Math.min(frame, target.endFrame);
-      onUpdateClipRange(target.id, nextStart, target.endFrame);
+      onUpdateClipRange(target.id, nextStart, target.endFrame, 'drag');
       onSeekFrame(nextStart, true);
     } else if (mode.kind === 'out') {
       const nextEnd = Math.max(frame, target.startFrame);
-      onUpdateClipRange(target.id, target.startFrame, nextEnd);
+      onUpdateClipRange(target.id, target.startFrame, nextEnd, 'drag');
       onSeekFrame(nextEnd, true);
     }
   };
@@ -176,6 +181,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      onClipDragEnd?.();
       onSeekSettled?.(clientXToFrame(e.clientX));
     }
   };
@@ -189,6 +195,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
     e.stopPropagation();
     onSelectClip(clip.id);
     onFocusHandle(kind);
+    onClipDragStart?.();
     dragModeRef.current = { kind, clipId: clip.id };
     e.currentTarget.setPointerCapture(e.pointerId);
     onSeekFrame(kind === 'in' ? clip.startFrame : clip.endFrame);
@@ -215,6 +222,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      onClipDragEnd?.();
       onSeekSettled?.(clientXToFrame(e.clientX));
     }
   };
