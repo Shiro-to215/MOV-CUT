@@ -14,7 +14,6 @@ import {
   Clip,
   ExportProgressState,
   HandleFocus,
-  PreviewQuality,
   VideoInfo,
 } from './types/video';
 import {
@@ -45,8 +44,7 @@ export const App: React.FC = () => {
 
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [previewQuality, setPreviewQuality] = useState<PreviewQuality>('fast');
-  const [autoHqOnStop, setAutoHqOnStop] = useState(true);
+  const [cachedRanges, setCachedRanges] = useState<Array<[number, number]>>([]);
 
   const [selectedPresetId, setSelectedPresetId] = useState('full');
   const [viewportStartSec, setViewportStartSec] = useState(0);
@@ -179,10 +177,6 @@ export const App: React.FC = () => {
     setIsPlaying((p) => !p);
   }, []);
 
-  const handleToggleAutoHqOnStop = useCallback(() => {
-    setAutoHqOnStop((v) => !v);
-  }, []);
-
   const handleTimelineSeekFrame = useCallback(
     (f: number, isDragging?: boolean) => {
       setIsPlaying(false);
@@ -217,6 +211,7 @@ export const App: React.FC = () => {
       setCurrentFrame(0);
       setSelectedPresetId('full');
       setViewportStartSec(0);
+      setCachedRanges([]);
       setExportState(null);
     } catch (err) {
       setUiError(err instanceof Error ? err.message : String(err));
@@ -557,12 +552,11 @@ export const App: React.FC = () => {
             video={video}
             currentFrame={currentFrame}
             isPlaying={isPlaying}
-            previewQuality={previewQuality}
-            autoHqOnStop={autoHqOnStop}
             onFrameSync={handleFrameSyncFromPlayback}
             onPlaybackEnd={handlePlaybackEnd}
             onSelectVideo={handleSelectVideo}
             onWheelStep={stepFramesFast}
+            onCachedRangesChange={setCachedRanges}
           />
 
           <TransportBar
@@ -570,13 +564,9 @@ export const App: React.FC = () => {
             baseStartIso={baseStartIso}
             currentFrame={currentFrame}
             isPlaying={isPlaying}
-            previewQuality={previewQuality}
-            autoHqOnStop={autoHqOnStop}
             hasSelectedClip={Boolean(selectedClipId)}
             onTogglePlay={handleTogglePlay}
             onStepFrames={stepFramesFast}
-            onChangePreviewQuality={setPreviewQuality}
-            onToggleAutoHqOnStop={handleToggleAutoHqOnStop}
             onSetInFromPlayhead={handleSetInFromPlayhead}
             onSetOutFromPlayhead={handleSetOutFromPlayhead}
             onNewCrop={handleNewCrop}
@@ -591,6 +581,7 @@ export const App: React.FC = () => {
             presets={presets}
             selectedPresetId={activePreset?.id ?? 'full'}
             viewportStartSec={viewportStartSec}
+            cachedRanges={cachedRanges}
             onSelectPreset={handleSelectPreset}
             onChangeViewportStart={setViewportStartSec}
             onSeekFrame={handleTimelineSeekFrame}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Pause, Play, Plus } from 'lucide-react';
-import { PreviewQuality, VideoInfo } from '../types/video';
+import { VideoInfo } from '../types/video';
 import {
   formatAbsoluteTime,
   formatRelativeTime,
@@ -12,13 +12,9 @@ interface TransportBarProps {
   baseStartIso: string;
   currentFrame: number;
   isPlaying: boolean;
-  previewQuality: PreviewQuality;
-  autoHqOnStop: boolean;
   hasSelectedClip: boolean;
   onTogglePlay: () => void;
   onStepFrames: (delta: number) => void;
-  onChangePreviewQuality: (quality: PreviewQuality) => void;
-  onToggleAutoHqOnStop: () => void;
   onSetInFromPlayhead: () => void;
   onSetOutFromPlayhead: () => void;
   onNewCrop: () => void;
@@ -29,13 +25,9 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
   baseStartIso,
   currentFrame,
   isPlaying,
-  previewQuality,
-  autoHqOnStop,
   hasSelectedClip,
   onTogglePlay,
   onStepFrames,
-  onChangePreviewQuality,
-  onToggleAutoHqOnStop,
   onSetInFromPlayhead,
   onSetOutFromPlayhead,
   onNewCrop,
@@ -140,58 +132,6 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
         >
           終了 O
         </button>
-
-        <div className="transport-divider" />
-
-        <div
-          className="range-segmented"
-          role="group"
-          aria-label="プレビュー画質切替"
-        >
-          <button
-            type="button"
-            className={`range-seg-btn ${
-              previewQuality === 'fast' ? 'active' : ''
-            }`}
-            disabled={!video}
-            onClick={() => onChangePreviewQuality('fast')}
-            title="320px カラー全尺超高速キャッシュ（出力は元画質）"
-          >
-            高速
-          </button>
-          <button
-            type="button"
-            className={`range-seg-btn ${
-              previewQuality === 'original' ? 'active' : ''
-            }`}
-            disabled={!video}
-            onClick={() => onChangePreviewQuality('original')}
-            title="元画質カラー先読みキャッシュ（移動中は320px高速ハイブリッド）"
-          >
-            元画質
-          </button>
-        </div>
-
-        {previewQuality === 'fast' && (
-          <button
-            type="button"
-            className={`btn btn-step ${autoHqOnStop ? 'btn-recessed' : ''}`}
-            disabled={!video}
-            onClick={onToggleAutoHqOnStop}
-            aria-pressed={autoHqOnStop}
-            title="停止時に現在の1フレームだけを自動で元画質にくっきり表示（移動中のラグゼロ）"
-            style={
-              autoHqOnStop
-                ? {
-                    borderColor: 'var(--accent-primary)',
-                    color: 'var(--accent-primary)',
-                  }
-                : undefined
-            }
-          >
-            停止時くっきり
-          </button>
-        )}
       </div>
 
       <button

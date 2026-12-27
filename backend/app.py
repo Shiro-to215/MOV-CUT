@@ -70,27 +70,23 @@ class Api:
             height=info["height"],
             codec_name=info["codec_name"],
         )
+        cache = self._media_server.get_cache(token)
         base = self._media_server.base_url
         info["token"] = token
+        info["scrub_step"] = cache.scrub_step if cache is not None else 1
         info["video_url"] = f"{base}/video?token={token}"
+        info["stream_url"] = f"{base}/stream?token={token}"
         info["frame_url_template"] = f"{base}/frame?token={token}&frame={{frame}}"
         info["prefetch_url_template"] = f"{base}/prefetch?token={token}&center={{center}}"
+        info["fine_url_template"] = f"{base}/fine?token={token}&frame={{frame}}"
         info["batch_url_template"] = (
             f"{base}/frames_batch?token={token}&start={{start}}&count={{count}}"
         )
         info["stride_url_template"] = (
             f"{base}/frames_stride?token={token}&start={{start}}&step={{step}}&count={{count}}"
         )
-        info["sparse_url"] = f"{base}/sparse_map?token={token}"
-        info["keyframes_url_template"] = (
-            f"{base}/keyframes_range?token={token}&start={{start}}&end={{end}}"
-        )
-        info["stats_url_template"] = (
-            f"{base}/cache_stats?token={token}&quality={{quality}}"
-        )
-        info["release_url_template"] = (
-            f"{base}/release?token={token}&quality={{quality}}"
-        )
+        info["drag_map_url"] = f"{base}/drag_map?token={token}"
+        info["stats_url_template"] = f"{base}/cache_stats?token={token}"
         return info
 
     def select_output_folder(self) -> str | None:
@@ -268,7 +264,11 @@ def launch() -> None:
         easy_drag=False,
     )
     api.attach_window(window)
+    icon_path = Path(__file__).resolve().parent.parent / "assets" / "mov-cut.ico"
     try:
-        webview.start(debug=bool(os.environ.get("MOV_CUT_DEBUG")))
+        webview.start(
+            debug=bool(os.environ.get("MOV_CUT_DEBUG")),
+            icon=str(icon_path) if icon_path.is_file() else None,
+        )
     finally:
         media_server.stop()

@@ -1,5 +1,3 @@
-export type PreviewQuality = 'fast' | 'original';
-
 export interface VideoInfo {
   file_path: string;
   file_name: string;
@@ -15,24 +13,28 @@ export interface VideoInfo {
   start_time_iso: string;
   start_time_source: 'metadata' | 'mtime' | 'manual';
   token: string;
+  scrub_step: number;
   video_url: string;
+  stream_url: string;
   frame_url_template: string;
   prefetch_url_template: string;
+  fine_url_template: string;
   batch_url_template: string;
   stride_url_template?: string;
-  sparse_url?: string;
-  keyframes_url_template?: string;
+  drag_map_url: string;
   stats_url_template?: string;
-  release_url_template?: string;
 }
 
 export interface CacheStats {
-  cachedCount: number;
+  scrubCount: number;
+  scrubTotal: number;
+  scrubStep: number;
+  fineCount: number;
+  dragCount: number;
   totalFrames: number;
-  sparseCount: number;
-  sparseDone: boolean;
-  diskBytes: number;
+  ramBytes: number;
   hwAccel: string;
+  cachedRanges: Array<[number, number]>;
 }
 
 export interface Clip {

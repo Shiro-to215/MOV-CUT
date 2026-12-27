@@ -1,50 +1,56 @@
-"""Adaptive frame cache (320px color full-video disk store & HQ RAM window).
+"""Two-lane RAM frame cache optimized for zero-lag 320px color scrubbing.
 
-Features:
-- Persistent dynamic priority worker pool (zero stale queued futures on drag).
-- Express Keyframe-Ahead Stream (`-skip_frame nokey` + `showinfo` pts_time) for
-  heavy 2.7K/4K 240fps HEVC videos where full decode lags behind Ctrl+Arrow (650f/s).
-- Adaptive thread count & guarded `hevc_cuvid` resize for >= 2.5MP HEVC/AV1 videos.
-- Non-discarding single-flight Latest-Wins cold decoder so frames update live
-  during continuous stepping instead of self-aborting to zero output.
+Architecture:
+- Lane 1 (movcut-gpu-scrub): Single continuous GPU (CUVID) stream extracting
+  every `scrub_step` frame (10f at >=100fps, 5f at >=50fps, 1f at <50fps) into
+  RAM as 320px color JPEGs. Falls back cleanly to CPU if CUVID is unavailable.
+- Lane 2A (movcut-drag-map): Single low-priority CPU thread using persistent
+  PyAV (or ffmpeg fallback) to populate a global timeline I-frame map for
+  instant long-distance drag preview.
+- Lane 2B (movcut-fine-gop): Single CPU thread triggered on stop / 1f step
+  that decodes a small ±1f window around the playhead using persistent PyAV
+  (or CPU ffmpeg fallback) without ever touching the GPU.
+- Live Push Pub/Sub: Every decoded frame is pushed immediately to connected
+  /stream subscribers so the frontend receives frames one-by-one with zero
+  polling latency.
 """
 
 from __future__ import annotations
 
+import bisect
 import os
 import queue
-import re
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from backend.ffmpeg_locator import ensure_ffmpeg_paths
-from backend.frame_store import DiskFrameStore
+
+try:
+    import av  # type: ignore[import-not-found]
+except ImportError:
+    av = None
+
+try:
+    import cv2  # type: ignore[import-not-found]
+except ImportError:
+    cv2 = None
+
+KIND_SCRUB = 0
+KIND_FINE = 1
+KIND_DRAG_MAP = 2
 
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 _BG_CREATION_FLAGS = _CREATION_FLAGS | _BELOW_NORMAL
 
-_CUVID_SEMAPHORE = threading.Semaphore(2)
-_CUVID_HIGH_RES_DECODERS = {
+_CUVID_DECODERS = {
     "hevc": "hevc_cuvid",
     "h265": "hevc_cuvid",
     "av1": "av1_cuvid",
+    "h264": "h264_cuvid",
 }
-_PTS_RE = re.compile(r"pts_time:([0-9.]+)")
-
-
-def _default_worker_config() -> tuple[int, int]:
-    """Return (max_workers, ffmpeg_threads) tuned to stay laptop-friendly."""
-    cores = os.cpu_count() or 4
-    ffmpeg_threads = min(4, max(2, cores // 4))
-    if cores <= 6:
-        return 2, ffmpeg_threads
-    if cores <= 12:
-        return 3, ffmpeg_threads
-    return 4, ffmpeg_threads
 
 
 def _compute_window(center: int, total: int, size: int) -> tuple[int, int]:
@@ -78,6 +84,14 @@ def _compute_scaled_size(
     return out_w, out_h
 
 
+def _compute_scrub_step(fps: float) -> int:
+    if fps >= 100.0:
+        return 10
+    if fps >= 50.0:
+        return 5
+    return 1
+
+
 def _build_sparse_indices(total_frames: int) -> list[int]:
     """Return binary-subdivision frame indices covering [0, total_frames - 1]."""
     if total_frames <= 0:
@@ -85,7 +99,7 @@ def _build_sparse_indices(total_frames: int) -> list[int]:
     if total_frames == 1:
         return [0]
 
-    target = min(36, max(16, total_frames // 90))
+    target = min(160, max(24, total_frames // 240))
     target = min(target, total_frames)
 
     indices: list[int] = [0, total_frames - 1]
@@ -106,26 +120,46 @@ def _build_sparse_indices(total_frames: int) -> list[int]:
     return indices
 
 
-def _encode_cv_frame(
+def _set_av_auto_threads(stream: object) -> None:
+    cctx = getattr(stream, "cctx", None)
+    if cctx is not None:
+        cctx.thread_type = "AUTO"
+    else:
+        stream.thread_type = "AUTO"  # type: ignore[attr-defined]
+
+
+def _encode_av_frame_jpeg(
+    frame: object,
+    out_w: int,
+    out_h: int,
+    quality: int = 62,
+) -> bytes | None:
+    if cv2 is None:
+        return None
+    try:
+        bgr = frame.reformat(width=out_w, height=out_h, format="bgr24").to_ndarray()  # type: ignore[attr-defined]
+        ok_enc, buf = cv2.imencode(
+            ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+        )
+        if ok_enc:
+            return buf.tobytes()
+    except Exception:
+        return None
+    return None
+
+
+def _encode_cv_frame_jpeg(
     frame: object,
     max_dim: int = 320,
-    grayscale: bool = False,
-    quality: int = 65,
+    quality: int = 62,
 ) -> bytes | None:
-    import cv2
-
+    if cv2 is None:
+        return None
     img = frame
-    h, w = img.shape[:2]
-    longest = max(h, w)
-    if max_dim > 0 and longest > max_dim and longest > 0:
-        scale = max_dim / float(longest)
-        new_w = max(2, int(round(w * scale)) & ~1)
-        new_h = max(2, int(round(h * scale)) & ~1)
-        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-
-    if grayscale and len(img.shape) == 3:
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
+    h, w = img.shape[:2]  # type: ignore[attr-defined]
+    scaled = _compute_scaled_size(w, h, max_dim)
+    if scaled is not None and (scaled[0] != w or scaled[1] != h):
+        img = cv2.resize(img, scaled, interpolation=cv2.INTER_LINEAR)
     ok_enc, buf = cv2.imencode(
         ".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality]
     )
@@ -135,50 +169,30 @@ def _encode_cv_frame(
 
 
 class FrameCache:
-    """Thread-safe frame cache supporting full-video disk store or RAM sliding window."""
+    """Thread-safe 320px color RAM cache with GPU scrub stream and PyAV CPU lanes."""
 
     def __init__(
         self,
         max_dim: int = 320,
-        grayscale: bool = False,
-        window_size: int = 240,
         jpeg_qscale: int = 11,
-        max_workers: int | None = None,
-        ffmpeg_threads: int | None = None,
-        tier1_size: int = 300,
-        chunk_size: int = 600,
-        abort_jump_threshold: int = 600,
-        evict_margin: int = 40,
+        max_ram_bytes: int = 1_200 * 1024 * 1024,
         auto_start: bool = True,
-        disk_backed: bool = False,
-        full_video: bool = False,
     ) -> None:
-        default_workers, default_threads = _default_worker_config()
-        self._max_dim = max_dim
-        self._grayscale = grayscale
-        self._disk_backed = disk_backed
-        self._full_video = full_video
-        self._window_size = window_size
-        self._jpeg_qscale = jpeg_qscale
-        self._max_workers = max(
-            1, max_workers if max_workers is not None else default_workers
-        )
-        self._ffmpeg_threads = max(
-            1, ffmpeg_threads if ffmpeg_threads is not None else default_threads
-        )
-        self._tier1_size = max(1, tier1_size)
-        self._chunk_size = max(1, chunk_size)
-        self._effective_chunk_size = self._chunk_size
-        self._abort_jump_threshold = max(100, abort_jump_threshold)
-        self._evict_margin = evict_margin
-        self._hard_cap = window_size + evict_margin * 2
+        cores = os.cpu_count() or 4
+        self._max_dim = max(64, int(max_dim))
+        self._jpeg_qscale = max(2, min(31, int(jpeg_qscale)))
+        self._cv_quality = max(35, min(85, int(round(100 - self._jpeg_qscale * 3.4))))
+        self._max_ram_bytes = max(64 * 1024 * 1024, int(max_ram_bytes))
         self._auto_start = auto_start
+        self._cpu_threads = min(8, max(2, cores // 4))
 
-        self._cache_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
-        self._wake_event = threading.Event()
+        self._sub_lock = threading.Lock()
+
         self._stop_event = threading.Event()
-        self._startup_kf_ready = threading.Event()
+        self._scrub_wake = threading.Event()
+        self._fine_wake = threading.Event()
 
         self._file_path: Path | None = None
         self._total_frames: int = 0
@@ -188,75 +202,84 @@ class FrameCache:
         self._height: int = 0
         self._codec_name: str = ""
         self._hw_mode: str = "cpu"
+        self._scrub_step: int = 1
+        self._scrub_total: int = 0
 
         self._generation: int = 0
-        self._priority_epoch: int = 0
-        self._anchor_center: int = 0
+        self._stop_flag: bool = False
+
+        # Motion state
         self._target_center: int = 0
         self._direction: int = 1
         self._stride: int = 1
-        self._stop_flag: bool = False
+        self._last_motion_at: float = 0.0
 
-        # RAM sliding-window storage (when disk_backed=False)
-        self._frames: dict[int, bytes] = {}
-        # Disk segmented storage (when disk_backed=True)
-        self._store: DiskFrameStore | None = None
-        self._attempted: set[int] = set()
+        # RAM caches
+        self._scrub_frames: dict[int, bytes] = {}
+        self._scrub_ranges: list[list[int]] = []
+        self._scrub_bytes: int = 0
+        self._fine_frames: dict[int, bytes] = {}
+        self._fine_cap: int = 2400
+        self._drag_frames: dict[int, bytes] = {}
+        self._drag_cap: int = 400
 
-        # Sparse global map (<= 36 points) & separate live ahead keyframes
-        self._sparse_frames: dict[int, bytes] = {}
-        self._kf_frames: dict[int, bytes] = {}
-        self._sparse_done: bool = False
-        self._sparse_thread: threading.Thread | None = None
-        self._kf_covered_ranges: list[tuple[int, int]] = []
+        # Lane 1 (GPU/CPU continuous scrub stream) state
+        self._scrub_thread: threading.Thread | None = None
+        self._scrub_epoch: int = 0
+        self._scrub_proc: subprocess.Popen[bytes] | None = None
+        self._stream_dir: int = 0
+        self._stream_start: int = -1
+        self._stream_cursor: int = -1
+        self._stream_started_at: float = 0.0
 
-        # Dynamic persistent worker pool (dense full-frame backfill)
-        self._workers: list[threading.Thread] = []
-        self._in_flight_chunks: dict[int, tuple[int, int]] = {}
+        # Lane 2A (drag map) state
+        self._drag_thread: threading.Thread | None = None
 
-        # Dedicated independent keyframe-ahead thread (0ms startup, never blocked)
-        self._kf_wake = threading.Event()
-        self._kf_thread: threading.Thread | None = None
-        self._kf_epoch: int = 0
-        self._kf_active_range: tuple[int, int] | None = None
-        self._kf_stream_cursor: int = 0
-        self._kf_started_at: float = 0.0
-        self._kf_proc: subprocess.Popen[bytes] | None = None
+        # Lane 2B (fine 1f GOP decode) state
+        self._fine_thread: threading.Thread | None = None
+        self._fine_epoch: int = 0
+        self._fine_target: int | None = None
+        self._fine_dir: int = 1
+        self._fine_active_range: tuple[int, int] | None = None
+        self._fine_active_dir: int = 0
+        self._fine_stream_cursor: int = -1
+        self._fine_proc: subprocess.Popen[bytes] | None = None
 
-        # Active ffmpeg dense subprocesses and their (lo, hi, epoch) metadata
-        self._active_proc_meta: dict[
-            subprocess.Popen[bytes], tuple[int, int, int]
-        ] = {}
         self._killed_pids: set[int] = set()
 
-        # Non-discarding single-flight Latest-Wins cold decoder
-        self._cold_cv = threading.Condition()
-        self._cold_worker: threading.Thread | None = None
-        self._cold_latest_seq: int = 0
-        self._cold_active_seq: int = 0
-        self._cold_pending: tuple[int, int, bool, int] | None = None
-        self._cold_waiters: dict[
-            int, tuple[threading.Event, list[bytes | None]]
-        ] = {}
-        self._sync_cap: object | None = None
+        # Live push subscribers: queues receive (frame_idx, jpg_bytes, kind) or None on close
+        self._subscribers: list[queue.Queue[tuple[int, bytes, int] | None]] = []
 
     @property
-    def cache_dir(self) -> Path | None:
-        with self._cache_lock:
-            return self._store.cache_dir if self._store is not None else None
+    def scrub_step(self) -> int:
+        with self._lock:
+            return self._scrub_step
 
-    def _select_initial_hw_mode(
+    @property
+    def hw_mode(self) -> str:
+        with self._lock:
+            return self._hw_mode
+
+    def _select_hw_mode(
         self, width: int, height: int, codec_name: str
     ) -> str:
-        # Only use cuvid resize for high-res (>= 2.5MP) HEVC/AV1 where GPU resize
-        # avoids PCIe bottleneck; <= 1080p h264 is much faster on CPU.
-        if (
-            self._max_dim > 0
-            and width * height >= 2_500_000
-            and codec_name in _CUVID_HIGH_RES_DECODERS
-        ):
+        c = (codec_name or "").strip().lower()
+        if c in ("hevc", "h265", "av1"):
+            return "cuvid"
+        if c == "h264" and width * height >= 1_500_000:
             return "cuvid"
         return "cpu"
+
+    def _scaled_dims_locked(self) -> tuple[int, int]:
+        scaled = _compute_scaled_size(self._width, self._height, self._max_dim)
+        if scaled is not None:
+            return scaled
+        return self._max_dim, max(2, int(round(self._max_dim * 9 / 16)) & ~1)
+
+    def _scrub_total_for(self, total_frames: int, step: int) -> int:
+        if total_frames <= 0:
+            return 0
+        return ((total_frames - 1) // max(1, step)) + 1
 
     def open(
         self,
@@ -268,920 +291,644 @@ class FrameCache:
         height: int = 0,
         codec_name: str = "",
     ) -> None:
-        """Reset cache for a new video file and optionally start background workers."""
+        """Reset cache for a new video and immediately launch both lanes."""
         self.close()
         total = max(1, int(total_frames))
-        store = DiskFrameStore(total) if self._disk_backed else None
+        eff_fps = float(fps) if fps > 0 else 30.0
+        step = _compute_scrub_step(eff_fps)
 
-        with self._cache_lock:
+        with self._lock:
             self._file_path = file_path
             self._total_frames = total
-            self._fps = fps if fps > 0 else 30.0
-            self._fps_str = fps_str or f"{self._fps:.6f}"
+            self._fps = eff_fps
+            self._fps_str = fps_str or f"{eff_fps:.6f}"
             self._width = max(0, int(width))
             self._height = max(0, int(height))
             self._codec_name = (codec_name or "").strip().lower()
-            self._hw_mode = self._select_initial_hw_mode(
+            self._hw_mode = self._select_hw_mode(
                 self._width, self._height, self._codec_name
             )
-            if self._full_video:
-                self._effective_chunk_size = max(
-                    self._chunk_size, min(1800, int(round(self._fps * 6)))
-                )
-            else:
-                self._effective_chunk_size = self._chunk_size
+            self._scrub_step = step
+            self._scrub_total = self._scrub_total_for(total, step)
 
             self._generation += 1
-            self._priority_epoch = 0
-            self._anchor_center = 0
+            self._stop_flag = False
             self._target_center = 0
             self._direction = 1
             self._stride = 1
-            self._stop_flag = False
-            self._frames.clear()
-            self._store = store
-            self._attempted.clear()
-            self._in_flight_chunks.clear()
-            self._kf_active_range = None
-            self._kf_stream_cursor = 0
-            self._kf_started_at = 0.0
-            self._kf_epoch = 0
-            self._kf_covered_ranges.clear()
+            self._last_motion_at = 0.0
+
+            self._scrub_frames.clear()
+            self._scrub_ranges.clear()
+            self._scrub_bytes = 0
+            self._fine_frames.clear()
+            self._drag_frames.clear()
+
+            self._scrub_epoch = 0
+            self._stream_dir = 0
+            self._stream_start = -1
+            self._stream_cursor = -1
+            self._stream_started_at = 0.0
+            self._fine_epoch = 0
+            self._fine_target = None
+            self._fine_dir = 1
+            self._fine_active_range = None
+            self._fine_active_dir = 0
+            self._fine_stream_cursor = -1
+
             with self._proc_lock:
                 self._killed_pids.clear()
-            self._sparse_frames.clear()
-            self._kf_frames.clear()
-            self._sparse_done = not self._disk_backed
             self._stop_event.clear()
-            if self._disk_backed and self._full_video and self._auto_start:
-                self._startup_kf_ready.clear()
-            else:
-                self._startup_kf_ready.set()
 
         if self._auto_start:
-            # Rocket-Start: give movcut-kf-ahead exclusive priority for opening frames
-            self._ensure_kf_worker_started()
-            self._ensure_workers_started()
-        if self._disk_backed:
-            self._ensure_sparse_started()
+            self._ensure_scrub_thread()
+            self._ensure_drag_thread()
+            self._ensure_fine_thread()
 
-    def _ensure_workers_started(self) -> None:
-        with self._cache_lock:
+    def _ensure_scrub_thread(self) -> None:
+        with self._lock:
             if self._stop_flag or self._file_path is None:
                 return
-            alive = [w for w in self._workers if w.is_alive()]
-            self._workers = alive
-            needed = self._max_workers - len(alive)
-            for idx in range(needed):
-                worker_id = len(self._workers) + idx
-                t = threading.Thread(
-                    target=self._worker_loop,
-                    args=(worker_id,),
-                    daemon=True,
-                    name=f"movcut-worker-{worker_id}",
-                )
-                self._workers.append(t)
-                t.start()
-        self._wake_event.set()
-
-    def _ensure_kf_worker_started(self) -> None:
-        with self._cache_lock:
-            if (
-                self._stop_flag
-                or self._file_path is None
-                or not (self._disk_backed and self._full_video)
-            ):
+            if self._scrub_thread is not None and self._scrub_thread.is_alive():
                 return
-            if self._kf_thread is not None and self._kf_thread.is_alive():
-                return
-            self._kf_thread = threading.Thread(
-                target=self._kf_worker_loop,
+            self._scrub_thread = threading.Thread(
+                target=self._scrub_loop,
                 daemon=True,
-                name="movcut-kf-ahead",
+                name="movcut-gpu-scrub",
             )
-            self._kf_thread.start()
-        self._kf_wake.set()
+            self._scrub_thread.start()
+        self._scrub_wake.set()
 
-    def _kill_kf_proc(self) -> None:
+    def _ensure_drag_thread(self) -> None:
+        with self._lock:
+            if self._stop_flag or self._file_path is None:
+                return
+            if self._drag_thread is not None and self._drag_thread.is_alive():
+                return
+            self._drag_thread = threading.Thread(
+                target=self._drag_map_loop,
+                daemon=True,
+                name="movcut-drag-map",
+            )
+            self._drag_thread.start()
+
+    def _ensure_fine_thread(self) -> None:
+        with self._lock:
+            if self._stop_flag or self._file_path is None:
+                return
+            if self._fine_thread is not None and self._fine_thread.is_alive():
+                return
+            self._fine_thread = threading.Thread(
+                target=self._fine_loop,
+                daemon=True,
+                name="movcut-fine-gop",
+            )
+            self._fine_thread.start()
+
+    def _kill_proc_ref(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
         with self._proc_lock:
-            proc = self._kf_proc
-            if proc is not None and proc.pid is not None:
+            if proc.pid is not None:
                 self._killed_pids.add(proc.pid)
-        if proc is not None:
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:
-                pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
 
-    def _ensure_sparse_started(self) -> None:
-        with self._cache_lock:
-            if self._stop_flag or self._file_path is None or not self._disk_backed:
-                return
-            if self._sparse_thread is not None and self._sparse_thread.is_alive():
-                return
-            self._sparse_thread = threading.Thread(
-                target=self._sparse_loop,
-                daemon=True,
-                name="movcut-sparse-map",
-            )
-            self._sparse_thread.start()
-
-    def _ensure_cold_worker_started(self) -> None:
-        with self._cold_cv:
-            if self._cold_worker is not None and self._cold_worker.is_alive():
-                return
-            self._cold_worker = threading.Thread(
-                target=self._cold_decode_loop,
-                daemon=True,
-                name="movcut-cold-decode",
-            )
-            self._cold_worker.start()
-
-    def _terminate_procs(
-        self, keep_near_center: int | None = None, direction: int = 1
-    ) -> None:
-        """Kill active ffmpeg procs, sparing any decoding ahead of keep_near_center."""
+    def _kill_scrub_proc(self) -> None:
         with self._proc_lock:
-            items = list(self._active_proc_meta.items())
-            to_kill: list[subprocess.Popen[bytes]] = []
-            for proc, (lo, hi, _epoch) in items:
-                if keep_near_center is not None:
-                    if direction >= 0:
-                        if keep_near_center - 400 <= hi and lo <= keep_near_center + 12000:
-                            continue
-                    else:
-                        if lo <= keep_near_center + 400 and hi >= keep_near_center - 12000:
-                            continue
-                if proc.pid is not None:
-                    self._killed_pids.add(proc.pid)
-                to_kill.append(proc)
-        for proc in to_kill:
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-            except Exception:
-                pass
+            proc = self._scrub_proc
+        self._kill_proc_ref(proc)
+
+    def _kill_fine_proc(self) -> None:
+        with self._proc_lock:
+            proc = self._fine_proc
+        self._kill_proc_ref(proc)
 
     def close(self) -> None:
-        """Stop all workers, terminate active ffmpeg processes, and delete temp store."""
-        with self._cache_lock:
+        """Stop all lanes, terminate ffmpeg processes, close subscribers, clear RAM."""
+        with self._lock:
             self._stop_flag = True
             self._generation += 1
-            workers = list(self._workers)
-            self._workers.clear()
-            self._in_flight_chunks.clear()
-            self._kf_active_range = None
-            self._kf_covered_ranges.clear()
-            kf_thread = self._kf_thread
-            self._kf_thread = None
-            sparse_thread = self._sparse_thread
-            self._sparse_thread = None
+            self._scrub_epoch += 1
+            self._fine_epoch += 1
+            self._fine_target = None
+            self._fine_active_range = None
+            self._fine_active_dir = 0
+            self._fine_stream_cursor = -1
+            scrub_t = self._scrub_thread
+            self._scrub_thread = None
+            drag_t = self._drag_thread
+            self._drag_thread = None
+            fine_t = self._fine_thread
+            self._fine_thread = None
 
         self._stop_event.set()
-        self._startup_kf_ready.set()
-        self._wake_event.set()
-        self._kf_wake.set()
-        self._terminate_procs(keep_near_center=None)
-        self._kill_kf_proc()
+        self._scrub_wake.set()
+        self._fine_wake.set()
+        self._kill_scrub_proc()
+        self._kill_fine_proc()
 
-        with self._cold_cv:
-            cold_worker = self._cold_worker
-            self._cold_worker = None
-            self._cold_pending = None
-            self._cold_active_seq = 0
-            for ev, slot in self._cold_waiters.values():
-                slot[0] = None
-                ev.set()
-            self._cold_waiters.clear()
-            self._cold_cv.notify_all()
-
-        for w in workers:
-            if w.is_alive():
-                w.join(timeout=2.0)
-        if kf_thread is not None and kf_thread.is_alive():
-            kf_thread.join(timeout=2.0)
-        if sparse_thread is not None and sparse_thread.is_alive():
-            sparse_thread.join(timeout=2.0)
-        if cold_worker is not None and cold_worker.is_alive():
-            cold_worker.join(timeout=2.0)
-
-        if self._sync_cap is not None:
+        # Notify stream subscribers to terminate cleanly
+        with self._sub_lock:
+            subs = list(self._subscribers)
+            self._subscribers.clear()
+        for q in subs:
             try:
-                self._sync_cap.release()  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            self._sync_cap = None
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
 
-        with self._cache_lock:
-            self._frames.clear()
-            self._attempted.clear()
-            self._sparse_frames.clear()
-            self._kf_frames.clear()
-            store = self._store
-            self._store = None
+        for th in (scrub_t, drag_t, fine_t):
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
+
+        with self._lock:
+            self._scrub_frames.clear()
+            self._scrub_ranges.clear()
+            self._scrub_bytes = 0
+            self._fine_frames.clear()
+            self._drag_frames.clear()
             self._file_path = None
 
-        if store is not None:
-            store.close()
+    # --- Pub / Sub ---
 
-    def release_memory(self) -> None:
-        """Abort active workers and clear cached frames without closing the video."""
-        with self._cache_lock:
-            self._generation += 1
-            self._priority_epoch += 1
-            self._frames.clear()
-            self._attempted.clear()
-            self._in_flight_chunks.clear()
-            self._kf_active_range = None
-            self._kf_epoch += 1
-            self._kf_covered_ranges.clear()
-            store = self._store
-        self._terminate_procs(keep_near_center=None)
-        self._kill_kf_proc()
-        if store is not None:
-            store.clear()
+    def subscribe(self) -> queue.Queue[tuple[int, bytes, int] | None]:
+        q: queue.Queue[tuple[int, bytes, int] | None] = queue.Queue(maxsize=4096)
+        with self._sub_lock:
+            self._subscribers.append(q)
+        return q
 
-    def _has_frame_locked(self, frame_idx: int) -> bool:
-        if self._store is not None:
-            return self._store.has(frame_idx)
-        return frame_idx in self._frames
+    def unsubscribe(
+        self, q: queue.Queue[tuple[int, bytes, int] | None]
+    ) -> None:
+        with self._sub_lock:
+            try:
+                self._subscribers.remove(q)
+            except ValueError:
+                pass
 
-    def _get_cached_frame_locked(self, frame_idx: int) -> bytes | None:
-        if self._store is not None:
-            return self._store.get(frame_idx)
-        return self._frames.get(frame_idx)
+    def _publish(self, frame_idx: int, data: bytes, kind: int) -> None:
+        item = (frame_idx, data, kind)
+        with self._sub_lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(item)
+                except queue.Full:
+                    pass
 
-    def _put_frame(self, frame_idx: int, data: bytes, gen: int) -> None:
-        with self._cache_lock:
-            if self._generation != gen or self._stop_flag:
-                return
-            store = self._store
+    def get_initial_burst(
+        self, max_items: int = 120
+    ) -> list[tuple[int, bytes, int]]:
+        """Return already-cached drag map and nearby scrub frames for stream attach."""
+        out: list[tuple[int, bytes, int]] = []
+        with self._lock:
             center = self._target_center
-            if store is None:
-                self._frames[frame_idx] = data
-                return
-        store.put_many({frame_idx: data}, center_frame=center)
-
-    def request_center(
-        self, center_frame: int, direction: int = 1, stride: int = 1
-    ) -> dict[str, int | str | bool]:
-        """Update target center/direction/stride and wake dense + keyframe workers."""
-        should_abort_far = False
-        should_abort_kf = False
-        clamped = 0
-        with self._cache_lock:
-            clamped = max(0, min(self._total_frames - 1, int(center_frame)))
-            dir_norm = 1 if direction >= 0 else -1
-            stride_norm = max(1, min(120, abs(int(stride)) if stride else 1))
-
-            max_idx = self._total_frames - 1
-            probe_offsets = (0, 20, 40, 80, 160)
-            area_cached = all(
-                self._has_frame_locked(
-                    max(0, min(max_idx, clamped + dir_norm * off))
+            drag_items = sorted(self._drag_frames.items(), key=lambda kv: kv[0])
+            for idx, data in drag_items:
+                out.append((idx, data, KIND_DRAG_MAP))
+                if len(out) >= max_items // 2:
+                    break
+            step = self._scrub_step
+            start = max(0, (center // step) * step)
+            rem = max_items - len(out)
+            if rem > 0:
+                ahead = sorted(
+                    (f for f in self._scrub_frames if f >= start),
                 )
-                for off in probe_offsets
-            )
-            if dir_norm >= 0:
-                covered_dense = any(
-                    clamped - 200 <= hi and lo <= clamped + 2000
-                    for lo, hi in self._in_flight_chunks.values()
+                for idx in ahead[:rem]:
+                    out.append((idx, self._scrub_frames[idx], KIND_SCRUB))
+                rem = max_items - len(out)
+            if rem > 0:
+                behind = sorted(
+                    (f for f in self._scrub_frames if f < start),
+                    reverse=True,
                 )
-            else:
-                covered_dense = any(
-                    lo <= clamped + 200 and hi >= clamped - 2000
-                    for lo, hi in self._in_flight_chunks.values()
-                )
-            kf_rng = self._kf_active_range
-            if kf_rng is not None:
-                kf_lo, kf_hi = kf_rng
-                cursor = self._kf_stream_cursor
-                kf_age = time.monotonic() - self._kf_started_at
-                # Give newly spawned keyframe workers 5s startup grace on huge 10GB MP4s
-                # before considering them fallen behind the playhead.
-                covered_kf = (
-                    (kf_lo - 400 <= clamped <= kf_hi + 400)
-                    and (
-                        kf_age < 5.0
-                        or clamped <= max(kf_lo, cursor) + 6000
-                        or kf_hi - kf_lo <= 6000
-                    )
-                )
-            else:
-                covered_kf = False
-            jumped_far = (
-                abs(clamped - self._anchor_center) > self._abort_jump_threshold
-            )
+                for idx in behind[:rem]:
+                    out.append((idx, self._scrub_frames[idx], KIND_SCRUB))
+        return out
 
-            self._target_center = clamped
-            self._direction = dir_norm
-            self._stride = stride_norm
+    # --- Storage helpers ---
 
-            if kf_rng is not None and not covered_kf:
-                self._kf_epoch += 1
-                should_abort_kf = True
-
-            # Smoothly advance anchor when moving into active ahead workers
-            # so continuous forward stepping never self-kills ahead prefetchers.
-            if covered_dense:
-                self._anchor_center = clamped
-            elif jumped_far and not area_cached:
-                self._priority_epoch += 1
-                self._anchor_center = clamped
-                should_abort_far = True
-
-            store = self._store
-            total = self._total_frames
-            hw_mode = self._hw_mode
-            sparse_count = len(self._sparse_frames) + len(self._kf_frames)
-            sparse_done = self._sparse_done
-            ram_count = len(self._frames)
-            cached_min = min(self._frames) if ram_count else -1
-            cached_max = max(self._frames) if ram_count else -1
-
-        if should_abort_kf:
-            self._kill_kf_proc()
-        if should_abort_far:
-            self._terminate_procs(keep_near_center=clamped, direction=dir_norm)
-
-        self._ensure_workers_started()
-        self._ensure_kf_worker_started()
-        self._wake_event.set()
-        self._kf_wake.set()
-
-        if store is not None:
-            st = store.stats()
-            count = st["cached_count"]
-            disk_bytes = st["disk_bytes"]
-            disk_cap_bytes = st["disk_cap_bytes"]
-            target_count = total
+    def _add_scrub_range_locked(self, frame_idx: int) -> None:
+        ranges = self._scrub_ranges
+        step = self._scrub_step
+        if not ranges:
+            ranges.append([frame_idx, frame_idx])
+            return
+        # O(1) fast path for sequential forward streaming
+        last = ranges[-1]
+        if last[1] + step == frame_idx:
+            last[1] = frame_idx
+            return
+        if last[0] <= frame_idx <= last[1]:
+            return
+        pos = bisect.bisect_left(ranges, [frame_idx, frame_idx])
+        if pos > 0 and ranges[pos - 1][0] <= frame_idx <= ranges[pos - 1][1]:
+            return
+        if pos < len(ranges) and ranges[pos][0] <= frame_idx <= ranges[pos][1]:
+            return
+        merge_left = pos > 0 and ranges[pos - 1][1] + step >= frame_idx
+        merge_right = pos < len(ranges) and frame_idx + step >= ranges[pos][0]
+        if merge_left and merge_right:
+            ranges[pos - 1][1] = ranges[pos][1]
+            del ranges[pos]
+        elif merge_left:
+            ranges[pos - 1][1] = max(ranges[pos - 1][1], frame_idx)
+        elif merge_right:
+            ranges[pos][0] = min(ranges[pos][0], frame_idx)
         else:
-            count = ram_count
-            disk_bytes = 0
-            disk_cap_bytes = 0
-            target_count = min(total, self._window_size)
+            ranges.insert(pos, [frame_idx, frame_idx])
 
-        return {
-            "center": clamped,
-            "cached_min": cached_min,
-            "cached_max": cached_max,
-            "count": count,
-            "target_count": target_count,
-            "cached_count": count,
-            "total_frames": total,
-            "sparse_count": sparse_count,
-            "sparse_done": sparse_done,
-            "disk_bytes": disk_bytes,
-            "disk_cap_bytes": disk_cap_bytes,
-            "hw_accel": hw_mode,
-        }
-
-    def get_stats(self) -> dict[str, int | str | bool]:
-        with self._cache_lock:
-            store = self._store
-            total = self._total_frames
-            ram_count = len(self._frames)
-            sparse_count = len(self._sparse_frames) + len(self._kf_frames)
-            sparse_done = self._sparse_done
-            hw_mode = self._hw_mode
-
-        if store is not None:
-            st = store.stats()
-            cached_count = st["cached_count"]
-            disk_bytes = st["disk_bytes"]
-            disk_cap_bytes = st["disk_cap_bytes"]
-        else:
-            cached_count = ram_count
-            disk_bytes = 0
-            disk_cap_bytes = 0
-
-        return {
-            "cached_count": cached_count,
-            "total_frames": total,
-            "sparse_count": sparse_count,
-            "sparse_done": sparse_done,
-            "disk_bytes": disk_bytes,
-            "disk_cap_bytes": disk_cap_bytes,
-            "hw_accel": hw_mode,
-        }
-
-    def get_sparse_map(self) -> tuple[list[tuple[int, bytes]], bool]:
-        with self._cache_lock:
-            items = sorted(self._sparse_frames.items(), key=lambda kv: kv[0])
-            done = self._sparse_done
-        return items, done
-
-    def get_keyframes_in_range(
-        self, start_frame: int, end_frame: int, max_items: int = 240
-    ) -> list[tuple[int, bytes]]:
-        """Return sorted keyframe/sparse samples within [start_frame, end_frame]."""
-        lo = int(start_frame)
-        hi = int(end_frame)
-        limit = max(1, min(400, int(max_items)))
-        with self._cache_lock:
-            merged: dict[int, bytes] = {}
-            for k, v in self._sparse_frames.items():
-                if lo <= k <= hi:
-                    merged[k] = v
-            for k, v in self._kf_frames.items():
-                if lo <= k <= hi:
-                    merged[k] = v
-        hits = sorted(merged.items(), key=lambda kv: kv[0])
-        if len(hits) > limit:
-            step = len(hits) / float(limit)
-            hits = [hits[int(i * step)] for i in range(limit)]
-        return hits
-
-    def get_frame(self, frame_idx: int, exact: bool = False) -> bytes | None:
-        """Return cached JPEG or decode via non-discarding single-flight worker.
-
-        Only supersedes *pending unstarted* waiters; an actively running cold decode
-        always delivers its frame so continuous stepping keeps updating live.
-        """
-        with self._cache_lock:
-            if self._file_path is None:
-                return None
-            idx = max(0, min(self._total_frames - 1, int(frame_idx)))
-            cached = self._get_cached_frame_locked(idx)
-            gen = self._generation
-        if cached is not None:
-            return cached
-
-        self._ensure_cold_worker_started()
-
-        ev = threading.Event()
-        slot: list[bytes | None] = [None]
-        with self._cold_cv:
-            self._cold_latest_seq += 1
-            seq = self._cold_latest_seq
-            # Supersede only pending (unstarted) waiters, never the active decode
-            for old_seq, (old_ev, old_slot) in list(self._cold_waiters.items()):
-                if old_seq == self._cold_active_seq:
-                    continue
-                old_slot[0] = None
-                old_ev.set()
-                del self._cold_waiters[old_seq]
-            self._cold_waiters[seq] = (ev, slot)
-            use_exact = bool(exact or not self._disk_backed)
-            self._cold_pending = (seq, idx, use_exact, gen)
-            self._cold_cv.notify_all()
-
-        ev.wait(timeout=6.0)
-        with self._cold_cv:
-            self._cold_waiters.pop(seq, None)
-        return slot[0]
-
-    def _decode_single_ffmpeg(
-        self, file_path: Path, frame_idx: int
-    ) -> bytes | None:
-        ffmpeg_path, _ = ensure_ffmpeg_paths()
-        start_sec = frame_idx / self._fps
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{start_sec:.6f}",
-            "-i",
-            str(file_path),
-            "-an",
-            "-sn",
-            "-dn",
-            "-fps_mode",
-            "cfr",
-            "-r",
-            self._fps_str,
-            "-frames:v",
-            "1",
-        ]
-        if self._max_dim > 0:
-            scaled = _compute_scaled_size(
-                self._width, self._height, self._max_dim
-            )
-            if scaled is not None:
-                cmd.extend(
-                    ["-vf", f"scale={scaled[0]}:{scaled[1]}:flags=fast_bilinear"]
-                )
+    def _rebuild_scrub_ranges_locked(self) -> None:
+        keys = sorted(self._scrub_frames.keys())
+        if not keys:
+            self._scrub_ranges = []
+            return
+        step = self._scrub_step
+        out: list[list[int]] = [[keys[0], keys[0]]]
+        for k in keys[1:]:
+            if out[-1][1] + step >= k:
+                out[-1][1] = k
             else:
-                cmd.extend(
-                    ["-vf", f"scale={self._max_dim}:-2:flags=fast_bilinear"]
-                )
-        cmd.extend(
-            [
-                "-c:v",
-                "mjpeg",
-                "-q:v",
-                str(self._jpeg_qscale),
-                "-f",
-                "image2pipe",
-                "pipe:1",
-            ]
-        )
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                creationflags=_CREATION_FLAGS,
-                timeout=5.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                s_idx = proc.stdout.find(b"\xff\xd8")
-                if s_idx != -1:
-                    e_idx = proc.stdout.find(b"\xff\xd9", s_idx + 2)
-                    if e_idx != -1:
-                        return proc.stdout[s_idx : e_idx + 2]
-        except Exception:
-            return None
-        return None
+                out.append([k, k])
+        self._scrub_ranges = out
 
-    def _decode_single_cv(self, file_path: Path, frame_idx: int) -> bytes | None:
-        try:
-            import cv2
-        except ImportError:
-            return None
-
-        if self._sync_cap is None:
-            self._sync_cap = cv2.VideoCapture(str(file_path))
-        cap = self._sync_cap
-        if cap is None or not cap.isOpened():  # type: ignore[attr-defined]
-            return None
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)  # type: ignore[attr-defined]
-        ok, frame = cap.read()  # type: ignore[attr-defined]
-        if not ok or frame is None:
-            return None
-        cv_quality = 65 if self._max_dim > 0 else 88
-        return _encode_cv_frame(
-            frame,
-            max_dim=self._max_dim,
-            grayscale=self._grayscale,
-            quality=cv_quality,
-        )
-
-    def _cold_decode_loop(self) -> None:
-        while True:
-            with self._cold_cv:
-                while self._cold_pending is None:
-                    with self._cache_lock:
-                        if self._stop_flag:
-                            return
-                    self._cold_cv.wait(timeout=0.5)
-                seq, idx, use_exact, gen = self._cold_pending
-                self._cold_pending = None
-                self._cold_active_seq = seq
-
-            with self._cache_lock:
-                if (
-                    self._stop_flag
-                    or self._generation != gen
-                    or self._file_path is None
-                ):
-                    data = None
-                    file_path = None
-                else:
-                    data = self._get_cached_frame_locked(idx)
-                    file_path = self._file_path
-
-            if data is None and file_path is not None:
-                if use_exact:
-                    data = self._decode_single_ffmpeg(file_path, idx)
-                    if data is None:
-                        data = self._decode_single_cv(file_path, idx)
-                else:
-                    data = self._decode_single_cv(file_path, idx)
-                    if data is None:
-                        data = self._decode_single_ffmpeg(file_path, idx)
-
-                if data is not None:
-                    self._put_frame(idx, data, gen)
-
-            with self._cold_cv:
-                if self._cold_active_seq == seq:
-                    self._cold_active_seq = 0
-                waiter = self._cold_waiters.pop(seq, None)
-                if waiter is not None:
-                    ev, slot = waiter
-                    slot[0] = data
-                    ev.set()
-
-    def get_cached_batch(
-        self, start_frame: int, count: int
-    ) -> list[tuple[int, bytes]]:
-        """Return cached frames in [start_frame, start_frame + count) without blocking."""
-        with self._cache_lock:
-            if self._file_path is None or count <= 0:
-                return []
-            store = self._store
-            if store is None:
-                start = max(0, int(start_frame))
-                end = min(self._total_frames, start + int(count))
-                batch: list[tuple[int, bytes]] = []
-                for idx in range(start, end):
-                    data = self._frames.get(idx)
-                    if data is not None:
-                        batch.append((idx, data))
-                return batch
-        return store.get_batch(start_frame, count)
-
-    def get_cached_stride(
-        self, start_frame: int, step: int, count: int
-    ) -> list[tuple[int, bytes]]:
-        """Return cached frames along start_frame + k * step without blocking."""
-        with self._cache_lock:
-            if self._file_path is None or count <= 0 or step == 0:
-                return []
-            store = self._store
-            if store is None:
-                out: list[tuple[int, bytes]] = []
-                idx = int(start_frame)
-                max_idx = self._total_frames - 1
-                for _ in range(int(count)):
-                    if idx < 0 or idx > max_idx:
-                        break
-                    data = self._frames.get(idx)
-                    if data is not None:
-                        out.append((idx, data))
-                    idx += step
-                return out
-        return store.get_stride(start_frame, step, count)
-
-    def _evict_outside_ram(self, center: int) -> None:
-        with self._cache_lock:
-            if self._store is not None:
-                return
-            total = self._total_frames
-            full_lo, full_hi = _compute_window(center, total, self._window_size)
-            lo = full_lo - self._evict_margin
-            hi = full_hi + self._evict_margin
-            stale = [k for k in self._frames if k < lo or k > hi]
-            for k in stale:
-                del self._frames[k]
-            stale_att = [k for k in self._attempted if k < lo or k > hi]
-            for k in stale_att:
-                self._attempted.discard(k)
-            if len(self._frames) > self._hard_cap:
-                excess = len(self._frames) - self._hard_cap
+    def _store_scrub_frame(self, frame_idx: int, data: bytes, gen: int) -> bool:
+        """Store a scrub-grid frame. Returns True if newly added."""
+        should_publish = False
+        with self._lock:
+            if self._stop_flag or self._generation != gen:
+                return False
+            if frame_idx in self._scrub_frames:
+                return False
+            self._scrub_frames[frame_idx] = data
+            self._scrub_bytes += len(data)
+            self._add_scrub_range_locked(frame_idx)
+            should_publish = True
+            if self._scrub_bytes > self._max_ram_bytes:
+                center = self._target_center
+                target_bytes = int(self._max_ram_bytes * 0.85)
                 farthest = sorted(
-                    self._frames.keys(),
+                    self._scrub_frames.keys(),
+                    key=lambda f: abs(f - center),
+                    reverse=True,
+                )
+                for k in farthest:
+                    if self._scrub_bytes <= target_bytes:
+                        break
+                    removed = self._scrub_frames.pop(k, None)
+                    if removed is not None:
+                        self._scrub_bytes = max(0, self._scrub_bytes - len(removed))
+                self._rebuild_scrub_ranges_locked()
+        if should_publish:
+            self._publish(frame_idx, data, KIND_SCRUB)
+        return should_publish
+
+    def _store_fine_frame(self, frame_idx: int, data: bytes, gen: int) -> bool:
+        should_publish = False
+        with self._lock:
+            if self._stop_flag or self._generation != gen:
+                return False
+            if frame_idx in self._fine_frames:
+                return False
+            self._fine_frames[frame_idx] = data
+            should_publish = True
+            if len(self._fine_frames) > self._fine_cap:
+                center = self._target_center
+                excess = len(self._fine_frames) - int(self._fine_cap * 0.85)
+                farthest = sorted(
+                    self._fine_frames.keys(),
                     key=lambda f: abs(f - center),
                     reverse=True,
                 )[:excess]
                 for k in farthest:
-                    del self._frames[k]
+                    self._fine_frames.pop(k, None)
+        if should_publish:
+            self._publish(frame_idx, data, KIND_FINE)
+        return should_publish
 
-    def _is_range_in_flight_locked(self, lo: int, hi: int) -> bool:
-        for fl, fh in self._in_flight_chunks.values():
-            if not (hi < fl or lo > fh):
-                return True
-        return False
+    def _store_drag_frame(self, frame_idx: int, data: bytes, gen: int) -> bool:
+        should_publish = False
+        with self._lock:
+            if self._stop_flag or self._generation != gen:
+                return False
+            if frame_idx in self._drag_frames:
+                return False
+            if len(self._drag_frames) >= self._drag_cap:
+                return False
+            self._drag_frames[frame_idx] = data
+            should_publish = True
+        if should_publish:
+            self._publish(frame_idx, data, KIND_DRAG_MAP)
+        return should_publish
 
-    def _is_kf_range_covered_locked(self, lo: int, hi: int) -> bool:
-        for cl, ch in self._kf_covered_ranges:
-            if cl <= lo + 200 and ch >= lo + min(1500, (hi - lo) // 2):
-                return True
-        return False
+    # --- Motion / Control API ---
 
-    def _find_first_chunk_locked(
-        self, lo: int, hi: int, chunk_size: int, from_end: bool = False
-    ) -> tuple[int, int] | None:
-        if lo > hi:
-            return None
-        if not from_end:
-            cur = lo
-            while cur <= hi:
-                while cur <= hi and (
-                    self._has_frame_locked(cur)
-                    or cur in self._attempted
-                    or self._is_range_in_flight_locked(cur, cur)
+    def request_motion(
+        self,
+        center_frame: int,
+        direction: int = 1,
+        stride: int = 1,
+        is_dragging: bool = False,
+    ) -> dict[str, int | str | bool]:
+        """Update playhead focus, direction, and stride without killing active ahead stream."""
+        abort_scrub = False
+        abort_fine = False
+        with self._lock:
+            total = max(1, self._total_frames)
+            clamped = max(0, min(total - 1, int(center_frame)))
+            dir_norm = 1 if direction >= 0 else -1
+            stride_norm = max(1, min(120, abs(int(stride)) if stride else 1))
+            step = self._scrub_step
+
+            self._target_center = clamped
+            self._direction = dir_norm
+            self._stride = stride_norm
+            self._last_motion_at = time.monotonic()
+
+            # Keep Lane 1 100% uncontested while dragging or fast-stepping
+            if is_dragging or stride_norm >= 8:
+                self._fine_epoch += 1
+                self._fine_target = None
+                abort_fine = True
+
+            # Check if upcoming scrub frames are already cached
+            aligned = (clamped // step) * step
+            probe_ok = all(
+                (aligned + dir_norm * step * k) in self._scrub_frames
+                for k in range(4)
+                if 0 <= (aligned + dir_norm * step * k) < total
+            )
+
+            # Determine if the currently running Lane 1 stream already covers us
+            s_dir = self._stream_dir
+            s_start = self._stream_start
+            s_cur = self._stream_cursor
+            s_age = time.monotonic() - self._stream_started_at
+
+            if s_dir > 0 and dir_norm > 0 and s_start >= 0:
+                # Forward stream: never self-kill if playhead is within or close ahead
+                covered = (
+                    s_start - 200 <= clamped <= max(s_start, s_cur) + 12000
+                ) or (s_age < 1.5 and s_start - 200 <= clamped <= s_start + 6000)
+                if not covered and not probe_ok:
+                    self._scrub_epoch += 1
+                    abort_scrub = True
+            elif s_dir < 0 and dir_norm < 0 and s_start >= 0:
+                covered = (s_start - 2400 <= clamped <= s_start + 400)
+                if not covered and not probe_ok:
+                    self._scrub_epoch += 1
+                    abort_scrub = True
+            elif s_dir != 0 and s_dir != dir_norm and not probe_ok:
+                # Flipped direction into uncached territory
+                self._scrub_epoch += 1
+                abort_scrub = True
+
+        if abort_fine:
+            self._kill_fine_proc()
+        if abort_scrub:
+            self._kill_scrub_proc()
+
+        self._ensure_scrub_thread()
+        self._scrub_wake.set()
+        return self.get_stats()
+
+    def request_fine(self, frame_idx: int, direction: int = 1) -> None:
+        """Schedule directional CPU 1f-precision decode without self-canceling active stream."""
+        abort_fine = False
+        with self._lock:
+            if self._stop_flag or self._file_path is None:
+                return
+            total = self._total_frames
+            clamped = max(0, min(total - 1, int(frame_idx)))
+            dir_norm = -1 if direction < 0 else 1
+            prev_fine_dir = self._fine_dir
+            self._target_center = clamped
+            self._fine_dir = dir_norm
+
+            if self._scrub_step == 1:
+                lo_s = max(0, clamped - 12)
+                hi_s = min(total - 1, clamped + 80)
+                if all(f in self._scrub_frames for f in range(lo_s, hi_s + 1)):
+                    return
+
+            # Early lookahead check: only skip if full 80f ahead is already cached
+            if dir_norm > 0:
+                lo_check = clamped
+                hi_check = min(total - 1, clamped + 80)
+            else:
+                lo_check = max(0, clamped - 80)
+                hi_check = clamped
+            all_ready = all(
+                (f in self._fine_frames or f in self._scrub_frames)
+                for f in range(lo_check, hi_check + 1)
+            )
+            if all_ready:
+                return
+
+            # Zero self-cancel guard: keep active fine decode running if target stays in coverage
+            active_rng = self._fine_active_range
+            if active_rng is not None and self._fine_active_dir == dir_norm:
+                a_lo, a_hi = active_rng
+                if dir_norm > 0 and (
+                    a_lo - 24 <= clamped <= max(a_hi, self._fine_stream_cursor) + 240
                 ):
-                    cur += 1
-                if cur > hi:
-                    return None
-                span_start = cur
-                while (
-                    cur <= hi
-                    and (cur - span_start) < chunk_size
-                    and not self._has_frame_locked(cur)
-                    and cur not in self._attempted
-                    and not self._is_range_in_flight_locked(cur, cur)
-                ):
-                    cur += 1
-                return span_start, cur - span_start
-            return None
+                    self._fine_target = clamped
+                    return
+                if dir_norm < 0 and (a_lo - 240 <= clamped <= a_hi + 24):
+                    self._fine_target = clamped
+                    return
 
-        cur = hi
-        while cur >= lo:
-            while cur >= lo and (
-                self._has_frame_locked(cur)
-                or cur in self._attempted
-                or self._is_range_in_flight_locked(cur, cur)
-            ):
-                cur -= 1
-            if cur < lo:
+            if self._fine_target is not None and prev_fine_dir == dir_norm:
+                if abs(self._fine_target - clamped) <= 24:
+                    return
+
+            self._fine_target = clamped
+            self._fine_epoch += 1
+            abort_fine = True
+
+        if abort_fine:
+            self._kill_fine_proc()
+        self._ensure_fine_thread()
+        self._fine_wake.set()
+
+    # --- Public query API ---
+
+    def get_frame(self, frame_idx: int) -> bytes | None:
+        """Return cached JPEG or decode one frame synchronously on CPU."""
+        with self._lock:
+            if self._file_path is None:
                 return None
-            span_end = cur
-            while (
-                cur >= lo
-                and (span_end - cur) < chunk_size
-                and not self._has_frame_locked(cur)
-                and cur not in self._attempted
-                and not self._is_range_in_flight_locked(cur, cur)
-            ):
-                cur -= 1
-            span_start = cur + 1
-            return span_start, span_end - span_start + 1
+            idx = max(0, min(self._total_frames - 1, int(frame_idx)))
+            hit = self._fine_frames.get(idx) or self._scrub_frames.get(idx)
+            if hit is not None:
+                return hit
+            file_path = self._file_path
+            fps = self._fps
+            out_w, out_h = self._scaled_dims_locked()
+            gen = self._generation
+
+        data = self._decode_single_cpu(file_path, idx, fps, out_w, out_h)
+        if data is not None:
+            self._store_fine_frame(idx, data, gen)
+        return data
+
+    def get_cached_batch(
+        self, start_frame: int, count: int
+    ) -> list[tuple[int, bytes]]:
+        with self._lock:
+            if self._file_path is None or count <= 0:
+                return []
+            start = max(0, int(start_frame))
+            end = min(self._total_frames, start + int(count))
+            out: list[tuple[int, bytes]] = []
+            for idx in range(start, end):
+                data = self._fine_frames.get(idx) or self._scrub_frames.get(idx)
+                if data is not None:
+                    out.append((idx, data))
+            return out
+
+    def get_cached_stride(
+        self, start_frame: int, step: int, count: int
+    ) -> list[tuple[int, bytes]]:
+        with self._lock:
+            if self._file_path is None or count <= 0 or step == 0:
+                return []
+            out: list[tuple[int, bytes]] = []
+            idx = int(start_frame)
+            max_idx = self._total_frames - 1
+            for _ in range(int(count)):
+                if idx < 0 or idx > max_idx:
+                    break
+                data = self._fine_frames.get(idx) or self._scrub_frames.get(idx)
+                if data is not None:
+                    out.append((idx, data))
+                idx += step
+            return out
+
+    def get_drag_map(self) -> list[tuple[int, bytes]]:
+        with self._lock:
+            return sorted(self._drag_frames.items(), key=lambda kv: kv[0])
+
+    def get_stats(self) -> dict[str, int | str | bool]:
+        with self._lock:
+            ram_bytes = self._scrub_bytes
+            for v in self._fine_frames.values():
+                ram_bytes += len(v)
+            for v in self._drag_frames.values():
+                ram_bytes += len(v)
+            return {
+                "scrub_count": len(self._scrub_frames),
+                "scrub_total": self._scrub_total,
+                "scrub_step": self._scrub_step,
+                "fine_count": len(self._fine_frames),
+                "drag_count": len(self._drag_frames),
+                "total_frames": self._total_frames,
+                "hw_accel": self._hw_mode,
+                "ram_bytes": ram_bytes,
+                "cached_ranges": [
+                    [lo, min(self._total_frames - 1, hi + self._scrub_step - 1)]
+                    for lo, hi in self._scrub_ranges
+                ],
+            }
+
+    # --- Lane 1: Single continuous GPU (CUVID) scrub stream ---
+
+    def _find_next_forward_start_locked(self, center: int) -> int | None:
+        step = self._scrub_step
+        total = self._total_frames
+        start = (max(0, center) // step) * step
+        cur = start
+        while cur < total:
+            if cur not in self._scrub_frames:
+                return cur
+            cur += step
+        # Ahead fully cached; wrap to backfill from frame 0
+        cur = 0
+        while cur < start:
+            if cur not in self._scrub_frames:
+                return cur
+            cur += step
         return None
 
-    def _claim_next_task(
-        self, worker_id: int
-    ) -> tuple[str, int, int, int, int, int] | None:
-        """Dynamically claim highest-priority dense chunk for worker_id."""
-        with self._cache_lock:
-            if self._stop_flag or self._file_path is None:
-                return None
-            gen = self._generation
-            epoch = self._priority_epoch
-            center = self._target_center
-            direction = self._direction
-            total = self._total_frames
-            max_idx = max(0, total - 1)
-
-            csize_main = self._effective_chunk_size
-            # Priority 1: Immediate neighborhood (tagged is_tier1=1 for fast CPU start)
-            if not self._full_video:
-                t1_lo, t1_hi = _compute_window(center, total, self._tier1_size)
-                win_lo, win_hi = _compute_window(center, total, self._window_size)
-                search_plan: list[tuple[int, int, int, bool, int]] = [
-                    (t1_lo, t1_hi, self._tier1_size, False, 1),
-                    (min(total, t1_hi + 1), win_hi, csize_main, False, 0),
-                    (win_lo, max(-1, t1_lo - 1), csize_main, True, 0),
-                ]
-            elif direction >= 0:
-                t1_lo = max(0, center - 60)
-                t1_hi = min(max_idx, center + self._tier1_size)
-                near_ahead_hi = min(max_idx, t1_hi + 6000)
-                near_back_lo = max(0, t1_lo - 1800)
-                search_plan = [
-                    (center, t1_hi, self._tier1_size, False, 1),
-                    (t1_lo, max(-1, center - 1), self._tier1_size, True, 1),
-                    (min(total, t1_hi + 1), near_ahead_hi, csize_main, False, 0),
-                    (near_back_lo, max(-1, t1_lo - 1), csize_main, True, 0),
-                    (min(total, near_ahead_hi + 1), max_idx, csize_main, False, 0),
-                    (0, max(-1, near_back_lo - 1), csize_main, True, 0),
-                ]
-            else:
-                t1_lo = max(0, center - self._tier1_size)
-                t1_hi = min(max_idx, center + 60)
-                near_ahead_lo = max(0, t1_lo - 6000)
-                near_back_hi = min(max_idx, t1_hi + 1800)
-                search_plan = [
-                    (t1_lo, center, self._tier1_size, True, 1),
-                    (min(total, center + 1), t1_hi, self._tier1_size, False, 1),
-                    (near_ahead_lo, max(-1, t1_lo - 1), csize_main, True, 0),
-                    (min(total, t1_hi + 1), near_back_hi, csize_main, False, 0),
-                    (0, max(-1, near_ahead_lo - 1), csize_main, True, 0),
-                    (min(total, near_back_hi + 1), max_idx, csize_main, False, 0),
-                ]
-
-            for lo, hi, csize, from_end, is_tier1 in search_plan:
-                found = self._find_first_chunk_locked(
-                    lo, hi, csize, from_end=from_end
-                )
-                if found is not None:
-                    start, count = found
-                    self._in_flight_chunks[worker_id] = (
-                        start,
-                        start + count - 1,
-                    )
-                    return ("dense", start, count, is_tier1, gen, epoch)
-
+    def _find_reverse_chunk_locked(self, center: int) -> tuple[int, int] | None:
+        step = self._scrub_step
+        total = self._total_frames
+        end_aligned = (max(0, min(total - 1, center)) // step) * step
+        # Walk back to find nearest missing scrub slot at or before center
+        target_end = end_aligned
+        while target_end >= 0 and target_end in self._scrub_frames:
+            target_end -= step
+        if target_end < 0:
             return None
+        chunk_frames = max(step * 60, min(2400, int(round(self._fps * 10.0))))
+        chunk_frames = (chunk_frames // step) * step
+        start = max(0, target_end - chunk_frames + step)
+        start = (start // step) * step
+        count = ((target_end - start) // step) + 1
+        return start, max(1, count)
 
-    def _build_ffmpeg_dense_cmd(
+    def _build_scrub_cmd(
         self,
         ffmpeg_path: str,
         file_path: Path,
         start_frame: int,
-        count: int,
         hw_mode: str,
+        max_output_frames: int | None,
     ) -> list[str]:
-        start_sec = start_frame / self._fps
-        scaled = _compute_scaled_size(self._width, self._height, self._max_dim)
-        cmd = [ffmpeg_path, "-nostdin", "-loglevel", "error"]
-        use_cuvid = (
-            hw_mode == "cuvid" and self._codec_name in _CUVID_HIGH_RES_DECODERS
-        )
-        if use_cuvid:
-            dec = _CUVID_HIGH_RES_DECODERS[self._codec_name]
-            cmd.extend(["-threads", "2", "-c:v", dec])
-            if scaled is not None:
-                cmd.extend(["-resize", f"{scaled[0]}x{scaled[1]}"])
-        else:
-            cmd.extend(["-threads", str(self._ffmpeg_threads)])
-
-        cmd.extend(
-            [
-                "-ss",
-                f"{start_sec:.6f}",
-                "-i",
-                str(file_path),
-                "-an",
-                "-sn",
-                "-dn",
-                "-fps_mode",
-                "cfr",
-                "-r",
-                self._fps_str,
-                "-frames:v",
-                str(count),
-            ]
-        )
-        vf_parts: list[str] = []
-        if not use_cuvid and self._max_dim > 0:
-            if scaled is not None:
-                vf_parts.append(
-                    f"scale={scaled[0]}:{scaled[1]}:flags=fast_bilinear"
-                )
-            else:
-                vf_parts.append(
-                    f"scale={self._max_dim}:-2:flags=fast_bilinear"
-                )
-        if self._grayscale:
-            vf_parts.append("format=gray")
-        if vf_parts:
-            cmd.extend(["-vf", ",".join(vf_parts)])
-        cmd.extend(
-            [
-                "-c:v",
-                "mjpeg",
-                "-q:v",
-                str(self._jpeg_qscale),
-                "-f",
-                "image2pipe",
-                "pipe:1",
-            ]
-        )
-        return cmd
-
-    def _stream_keyframes_ffmpeg(
-        self,
-        ffmpeg_path: str,
-        file_path: Path,
-        kf_lo: int,
-        kf_hi: int,
-        gen: int,
-        my_epoch: int,
-        is_continuous: bool = False,
-    ) -> int:
-        """Stream only keyframes in [kf_lo, kf_hi] with exact pts_time from showinfo.
-
-        When is_continuous=True, omits -t cutoff so a single ffmpeg process streams
-        unbroken to EOF with smart ahead-pacing (pauses if >30,000f ahead of playhead).
-        """
-        with self._cache_lock:
-            if self._stop_flag or self._generation != gen:
-                return 0
+        with self._lock:
             fps = self._fps
-            total = self._total_frames
-            width = self._width
-            height = self._height
-            threads = self._ffmpeg_threads
+            fps_str = self._fps_str
+            step = self._scrub_step
+            codec = self._codec_name
+            out_w, out_h = self._scaled_dims_locked()
             qscale = self._jpeg_qscale
-            self._kf_stream_cursor = kf_lo
 
-        start_sec = kf_lo / fps
-        scaled = _compute_scaled_size(width, height, self._max_dim)
-        scale_filter = (
-            f"scale={scaled[0]}:{scaled[1]}:flags=fast_bilinear"
-            if scaled is not None
-            else f"scale={self._max_dim}:-2:flags=fast_bilinear"
-        )
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-skip_frame",
-            "nokey",
-            "-threads",
-            str(threads),
-            "-ss",
-            f"{start_sec:.6f}",
-            "-i",
-            str(file_path),
-        ]
-        if not is_continuous:
-            dur_sec = max(0.5, (kf_hi - kf_lo + 1) / fps)
+        start_sec = max(0.001, start_frame / fps)
+        cmd = [ffmpeg_path, "-nostdin", "-loglevel", "error"]
+        use_cuvid = hw_mode == "cuvid" and codec in _CUVID_DECODERS
+        if use_cuvid:
+            cmd.extend(["-c:v", _CUVID_DECODERS[codec], "-resize", f"{out_w}x{out_h}"])
+        else:
+            cmd.extend(["-threads", str(self._cpu_threads)])
+
+        cmd.extend(["-ss", f"{start_sec:.6f}", "-i", str(file_path)])
+        if max_output_frames is not None:
+            dur_sec = max(0.2, (max_output_frames * step) / fps)
             cmd.extend(["-t", f"{dur_sec:.6f}"])
+
+        cmd.extend(["-an", "-sn", "-dn"])
+        vf_parts: list[str] = []
+        if not use_cuvid:
+            vf_parts.append(f"scale={out_w}:{out_h}:flags=fast_bilinear")
+        if step > 1:
+            vf_parts.append(f"select=not(mod(n\\,{step}))")
+            cmd.extend(["-vf", ",".join(vf_parts), "-fps_mode", "vfr"])
+        else:
+            if vf_parts:
+                cmd.extend(["-vf", ",".join(vf_parts)])
+            cmd.extend(["-fps_mode", "cfr", "-r", fps_str])
+
         cmd.extend(
             [
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                f"{scale_filter},showinfo",
-                "-fps_mode",
-                "vfr",
                 "-c:v",
                 "mjpeg",
                 "-q:v",
@@ -1191,55 +938,51 @@ class FrameCache:
                 "pipe:1",
             ]
         )
+        return cmd
 
+    def _run_scrub_stream(
+        self,
+        cmd: list[str],
+        start_frame: int,
+        gen: int,
+        my_epoch: int,
+        stream_dir: int,
+        max_output_frames: int | None,
+    ) -> tuple[bool, bool, int, int]:
+        """Run one continuous scrub ffmpeg pipe. Returns (ok, aborted, emitted, rc)."""
         emitted = 0
+        consecutive_dup = 0
         aborted = False
         buf = bytearray()
-        pts_q: queue.Queue[float | None] = queue.Queue()
 
-        def read_stderr(stream: object) -> None:
-            try:
-                assert stream is not None
-                for raw_line in stream:  # type: ignore[union-attr]
-                    line = raw_line.decode("utf-8", errors="ignore")
-                    m = _PTS_RE.search(line)
-                    if m:
-                        pts_q.put(float(m.group(1)))
-            except Exception:
-                pass
-            finally:
-                pts_q.put(None)
+        with self._lock:
+            step = self._scrub_step
+            total = self._total_frames
+            self._stream_dir = stream_dir
+            self._stream_start = start_frame
+            self._stream_cursor = start_frame
+            self._stream_started_at = time.monotonic()
 
         with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             creationflags=_BG_CREATION_FLAGS,
         ) as proc:
             with self._proc_lock:
-                self._kf_proc = proc
-            with self._cache_lock:
-                self._kf_started_at = time.monotonic()
-            stderr_thread = threading.Thread(
-                target=read_stderr, args=(proc.stderr,), daemon=True
-            )
-            stderr_thread.start()
+                self._scrub_proc = proc
             try:
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
                 while True:
-                    with self._cache_lock:
-                        if self._stop_flag or self._generation != gen:
+                    with self._lock:
+                        if (
+                            self._stop_flag
+                            or self._generation != gen
+                            or self._scrub_epoch != my_epoch
+                        ):
                             aborted = True
                             break
-                        if self._kf_epoch != my_epoch:
-                            if not (
-                                kf_lo - 400
-                                <= self._target_center
-                                <= kf_hi + 400
-                            ):
-                                aborted = True
-                                break
 
                     chunk = os.read(fd, 65536)
                     if not chunk:
@@ -1260,135 +1003,409 @@ class FrameCache:
                         jpg = bytes(buf[: e_idx + 2])
                         del buf[: e_idx + 2]
 
-                        try:
-                            rel_pts = pts_q.get(timeout=2.0)
-                        except queue.Empty:
-                            rel_pts = None
-                        if rel_pts is None:
-                            aborted = True
+                        frame_idx = start_frame + emitted * step
+                        if frame_idx >= total:
+                            aborted = False
                             break
 
-                        frame_idx = max(
-                            0,
-                            min(
-                                total - 1,
-                                int(round((start_sec + rel_pts) * fps)),
-                            ),
-                        )
-                        with self._cache_lock:
-                            if not self._stop_flag and self._generation == gen:
-                                self._kf_frames[frame_idx] = jpg
-                                self._kf_stream_cursor = frame_idx
-                                if len(self._kf_frames) > 4000:
-                                    # Evict frames farthest BEHIND playhead; never drop ahead frames
-                                    center_now = self._target_center
-                                    behind = [
-                                        f
-                                        for f in self._kf_frames
-                                        if f < center_now - 3000
-                                    ]
-                                    if behind:
-                                        drop_k = min(behind)
-                                    else:
-                                        drop_k = max(
-                                            self._kf_frames.keys(),
-                                            key=lambda f: abs(f - center_now),
-                                        )
-                                    self._kf_frames.pop(drop_k, None)
+                        added = self._store_scrub_frame(frame_idx, jpg, gen)
+                        with self._lock:
+                            self._stream_cursor = frame_idx
                         emitted += 1
-                        if emitted == 8:
-                            self._startup_kf_ready.set()
 
-                        # Smart ahead pacing for continuous forward stream
-                        if is_continuous:
-                            while True:
-                                with self._cache_lock:
-                                    if (
-                                        self._stop_flag
-                                        or self._generation != gen
-                                        or self._kf_epoch != my_epoch
-                                    ):
-                                        aborted = True
-                                        break
-                                    ahead = frame_idx - self._target_center
-                                    if ahead <= 30000:
-                                        break
-                                if self._stop_event.wait(0.05):
-                                    aborted = True
-                                    break
-                            if aborted:
+                        if added:
+                            consecutive_dup = 0
+                        else:
+                            consecutive_dup += 1
+                            if consecutive_dup >= 12:
+                                # Caught up to an already-cached region; jump to next gap
+                                aborted = True
                                 break
-                    if aborted:
+
+                        if max_output_frames is not None and emitted >= max_output_frames:
+                            break
+
+                        with self._lock:
+                            if (
+                                self._stop_flag
+                                or self._generation != gen
+                                or self._scrub_epoch != my_epoch
+                            ):
+                                aborted = True
+                                break
+
+                    if (
+                        aborted
+                        or (start_frame + emitted * step >= total)
+                        or (max_output_frames is not None and emitted >= max_output_frames)
+                    ):
                         break
 
-                # Detect external proc.kill() even when os.read() exited via EOF
                 with self._proc_lock:
                     if proc.pid is not None and proc.pid in self._killed_pids:
                         aborted = True
-                with self._cache_lock:
+                with self._lock:
                     if self._stop_flag or self._generation != gen:
                         aborted = True
 
                 if aborted and proc.poll() is None:
                     proc.kill()
-                proc.wait()
+                rc = proc.wait()
             finally:
-                self._startup_kf_ready.set()
                 with self._proc_lock:
                     if proc.pid is not None:
                         self._killed_pids.discard(proc.pid)
-                    if self._kf_proc is proc:
-                        self._kf_proc = None
-                stderr_thread.join(timeout=1.5)
+                    if self._scrub_proc is proc:
+                        self._scrub_proc = None
+                with self._lock:
+                    self._stream_dir = 0
+                    self._stream_start = -1
+                    self._stream_cursor = -1
 
-        if not aborted and emitted > 0:
-            with self._cache_lock:
-                if self._generation == gen and not self._stop_flag:
-                    self._kf_covered_ranges.append((kf_lo, kf_hi))
-                    if len(self._kf_covered_ranges) > 256:
-                        del self._kf_covered_ranges[:-256]
-        return emitted
+        return (not aborted and rc == 0 and emitted > 0), aborted, emitted, rc
 
-    def _run_pipe_once(
+    def _scrub_loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._stop_flag or self._file_path is None:
+                    return
+                gen = self._generation
+                my_epoch = self._scrub_epoch
+                center = self._target_center
+                direction = self._direction
+                file_path = self._file_path
+                hw_mode = self._hw_mode
+
+                if direction >= 0:
+                    start = self._find_next_forward_start_locked(center)
+                    max_out: int | None = None
+                    stream_dir = 1
+                else:
+                    rev = self._find_reverse_chunk_locked(center)
+                    if rev is not None:
+                        start, max_out = rev
+                        stream_dir = -1
+                    else:
+                        start = self._find_next_forward_start_locked(center)
+                        max_out = None
+                        stream_dir = 1
+
+            if start is None:
+                self._scrub_wake.wait(timeout=0.5)
+                self._scrub_wake.clear()
+                continue
+
+            try:
+                ffmpeg_path, _ = ensure_ffmpeg_paths()
+                cmd = self._build_scrub_cmd(
+                    ffmpeg_path, file_path, start, hw_mode, max_out
+                )
+                ok, aborted, emitted, rc = self._run_scrub_stream(
+                    cmd, start, gen, my_epoch, stream_dir, max_out
+                )
+                if not ok and not aborted and emitted == 0 and rc != 0 and hw_mode == "cuvid":
+                    with self._lock:
+                        if self._hw_mode == "cuvid":
+                            self._hw_mode = "cpu"
+                    cmd_cpu = self._build_scrub_cmd(
+                        ffmpeg_path, file_path, start, "cpu", max_out
+                    )
+                    self._run_scrub_stream(
+                        cmd_cpu, start, gen, my_epoch, stream_dir, max_out
+                    )
+            except Exception:
+                self._stop_event.wait(0.1)
+
+    # --- Lane 2A: Global drag map (CPU PyAV persistent container) ---
+
+    def _decode_single_cpu(
         self,
-        cmd: list[str],
-        start_frame: int,
-        count: int,
-        frame_step: int,
+        file_path: Path,
+        frame_idx: int,
+        fps: float,
+        out_w: int,
+        out_h: int,
+    ) -> bytes | None:
+        if av is not None and cv2 is not None:
+            container = None
+            try:
+                container = av.open(str(file_path))
+                stream = container.streams.video[0]
+                _set_av_auto_threads(stream)
+                target_sec = max(0.0, frame_idx / fps)
+                ts = int(target_sec / float(stream.time_base))
+                container.seek(ts, stream=stream, backward=True, any_frame=False)
+                last_frame = None
+                for frame in container.decode(stream):
+                    last_frame = frame
+                    if frame.time is None:
+                        break
+                    cur_idx = int(round(frame.time * fps))
+                    if cur_idx >= frame_idx:
+                        break
+                if last_frame is not None:
+                    return _encode_av_frame_jpeg(
+                        last_frame, out_w, out_h, quality=self._cv_quality
+                    )
+            except Exception:
+                pass
+            finally:
+                if container is not None:
+                    try:
+                        container.close()
+                    except Exception:
+                        pass
+
+        # Fallback: single ffmpeg CPU call
+        try:
+            ffmpeg_path, _ = ensure_ffmpeg_paths()
+            sec = max(0.0, frame_idx / fps)
+            cmd = [
+                ffmpeg_path,
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-ss",
+                f"{sec:.6f}",
+                "-i",
+                str(file_path),
+                "-an",
+                "-sn",
+                "-dn",
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={out_w}:{out_h}:flags=fast_bilinear",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                str(self._jpeg_qscale),
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                creationflags=_BG_CREATION_FLAGS,
+                timeout=6.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                s_idx = proc.stdout.find(b"\xff\xd8")
+                if s_idx != -1:
+                    e_idx = proc.stdout.find(b"\xff\xd9", s_idx + 2)
+                    if e_idx != -1:
+                        return proc.stdout[s_idx : e_idx + 2]
+        except Exception:
+            return None
+        return None
+
+    def _drag_map_loop(self) -> None:
+        # Let Lane 1 get a clean head start on open
+        if self._stop_event.wait(1.2):
+            return
+
+        with self._lock:
+            if self._stop_flag or self._file_path is None:
+                return
+            file_path = self._file_path
+            total = self._total_frames
+            fps = self._fps
+            gen = self._generation
+            out_w, out_h = self._scaled_dims_locked()
+
+        indices = _build_sparse_indices(total)
+
+        if av is not None and cv2 is not None:
+            container = None
+            try:
+                container = av.open(str(file_path))
+                stream = container.streams.video[0]
+                _set_av_auto_threads(stream)
+                tb = float(stream.time_base)
+                for idx in indices:
+                    with self._lock:
+                        if self._stop_flag or self._generation != gen:
+                            return
+                        recent_motion = (time.monotonic() - self._last_motion_at) < 0.5
+                    if recent_motion:
+                        if self._stop_event.wait(0.04):
+                            return
+                    try:
+                        ts = int(max(0.0, idx / fps) / tb)
+                        container.seek(ts, stream=stream, backward=True, any_frame=False)
+                        for frame in container.decode(stream):
+                            if frame.time is not None:
+                                kf_idx = max(
+                                    0, min(total - 1, int(round(frame.time * fps)))
+                                )
+                            else:
+                                kf_idx = idx
+                            jpg = _encode_av_frame_jpeg(
+                                frame, out_w, out_h, quality=self._cv_quality
+                            )
+                            if jpg is not None:
+                                self._store_drag_frame(kf_idx, jpg, gen)
+                                if kf_idx != idx:
+                                    self._store_drag_frame(idx, jpg, gen)
+                            break
+                    except Exception:
+                        continue
+                return
+            except Exception:
+                pass
+            finally:
+                if container is not None:
+                    try:
+                        container.close()
+                    except Exception:
+                        pass
+
+        # Fallback: single-threaded low-priority ffmpeg
+        for idx in indices:
+            with self._lock:
+                if self._stop_flag or self._generation != gen:
+                    return
+                recent_motion = (time.monotonic() - self._last_motion_at) < 0.5
+            if recent_motion:
+                if self._stop_event.wait(0.04):
+                    return
+            jpg = self._decode_single_cpu(file_path, idx, fps, out_w, out_h)
+            if jpg is not None:
+                self._store_drag_frame(idx, jpg, gen)
+
+    # --- Lane 2B: On-stop / 1f-step fine window (CPU only, never touches GPU) ---
+
+    def _decode_fine_range_av(
+        self,
+        container: object,
+        stream: object,
+        lo: int,
+        hi: int,
+        fps: float,
+        total: int,
+        out_w: int,
+        out_h: int,
         gen: int,
         my_epoch: int,
-        chunk_lo: int,
-        chunk_hi: int,
-    ) -> tuple[bool, bool, int]:
-        """Stream JPEG frames from ffmpeg pipe and write at start_frame + k * frame_step."""
+        continuous_forward: bool = False,
+    ) -> bool:
+        tb = float(stream.time_base)  # type: ignore[attr-defined]
+        ts = int(max(0.0, lo / fps) / tb)
+        container.seek(ts, stream=stream, backward=True, any_frame=False)  # type: ignore[attr-defined]
+        dynamic_hi = min(total - 1, hi)
+        with self._lock:
+            self._fine_active_range = (lo, dynamic_hi)
+            self._fine_stream_cursor = lo
+
+        for frame in container.decode(stream):  # type: ignore[attr-defined]
+            with self._lock:
+                if (
+                    self._stop_flag
+                    or self._generation != gen
+                    or self._fine_epoch != my_epoch
+                ):
+                    return False
+                if continuous_forward:
+                    dynamic_hi = min(
+                        total - 1, max(dynamic_hi, self._target_center + 240)
+                    )
+                    self._fine_active_range = (lo, dynamic_hi)
+
+            if frame.time is None:
+                continue
+            cur_idx = int(round(frame.time * fps))
+            if cur_idx < lo:
+                continue
+            cur_idx = max(0, min(total - 1, cur_idx))
+            with self._lock:
+                self._fine_stream_cursor = cur_idx
+                already = cur_idx in self._fine_frames or cur_idx in self._scrub_frames
+            if not already:
+                jpg = _encode_av_frame_jpeg(
+                    frame, out_w, out_h, quality=self._cv_quality
+                )
+                if jpg is not None:
+                    self._store_fine_frame(cur_idx, jpg, gen)
+
+            if cur_idx >= dynamic_hi:
+                if not continuous_forward or cur_idx >= total - 1:
+                    break
+                # Brief idle-wait to chain seamlessly with zero re-seek if holding Right
+                waited = 0.0
+                extend = False
+                while waited < 0.25:
+                    if self._stop_event.wait(0.03):
+                        return False
+                    waited += 0.03
+                    with self._lock:
+                        if (
+                            self._stop_flag
+                            or self._generation != gen
+                            or self._fine_epoch != my_epoch
+                        ):
+                            return False
+                        new_hi = min(total - 1, self._target_center + 240)
+                        if new_hi > cur_idx:
+                            dynamic_hi = new_hi
+                            self._fine_active_range = (lo, dynamic_hi)
+                            extend = True
+                            break
+                if not extend:
+                    break
+        return True
+
+    def _decode_fine_range_ffmpeg(
+        self,
+        file_path: Path,
+        lo: int,
+        hi: int,
+        fps: float,
+        fps_str: str,
+        total: int,
+        out_w: int,
+        out_h: int,
+        gen: int,
+        my_epoch: int,
+    ) -> bool:
+        ffmpeg_path, _ = ensure_ffmpeg_paths()
+        count = max(1, hi - lo + 1)
+        cmd = [
+            ffmpeg_path,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            str(self._cpu_threads),
+            "-ss",
+            f"{lo / fps:.6f}",
+            "-i",
+            str(file_path),
+            "-an",
+            "-sn",
+            "-dn",
+            "-fps_mode",
+            "cfr",
+            "-r",
+            fps_str,
+            "-frames:v",
+            str(count),
+            "-vf",
+            f"scale={out_w}:{out_h}:flags=fast_bilinear",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            str(self._jpeg_qscale),
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]
         emitted = 0
         aborted = False
-        pending: dict[int, bytes] = {}
         buf = bytearray()
-
-        def flush_pending() -> None:
-            if not pending:
-                return
-            need_evict = False
-            evict_center = chunk_lo
-            with self._cache_lock:
-                if self._generation != gen or self._stop_flag:
-                    pending.clear()
-                    return
-                store = self._store
-                evict_center = self._target_center
-                if store is None:
-                    self._frames.update(pending)
-                    if len(self._frames) > self._hard_cap:
-                        need_evict = True
-                    pending.clear()
-            if store is not None:
-                batch = dict(pending)
-                pending.clear()
-                store.put_many(batch, center_frame=evict_center)
-            elif need_evict:
-                self._evict_outside_ram(evict_center)
-
         with subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -1396,31 +1413,23 @@ class FrameCache:
             creationflags=_BG_CREATION_FLAGS,
         ) as proc:
             with self._proc_lock:
-                self._active_proc_meta[proc] = (chunk_lo, chunk_hi, my_epoch)
+                self._fine_proc = proc
             try:
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
                 while emitted < count:
-                    with self._cache_lock:
-                        if self._stop_flag or self._generation != gen:
+                    with self._lock:
+                        if (
+                            self._stop_flag
+                            or self._generation != gen
+                            or self._fine_epoch != my_epoch
+                        ):
                             aborted = True
                             break
-                        if self._priority_epoch != my_epoch:
-                            target = self._target_center
-                            cur_dir = self._direction
-                            if cur_dir >= 0:
-                                keep = target - 400 <= chunk_hi and chunk_lo <= target + 12000
-                            else:
-                                keep = chunk_lo <= target + 400 and chunk_hi >= target - 12000
-                            if not keep:
-                                aborted = True
-                                break
-
                     chunk = os.read(fd, 65536)
                     if not chunk:
                         break
                     buf.extend(chunk)
-
                     while emitted < count:
                         s_idx = buf.find(b"\xff\xd8")
                         if s_idx == -1:
@@ -1434,303 +1443,158 @@ class FrameCache:
                             break
                         jpg = bytes(buf[: e_idx + 2])
                         del buf[: e_idx + 2]
-                        pending[start_frame + emitted * frame_step] = jpg
+                        idx = lo + emitted
                         emitted += 1
-                        flush_threshold = 4 if emitted <= 32 else 16
-                        if len(pending) >= flush_threshold:
-                            flush_pending()
-
-                # Detect external proc.kill() even when os.read() returned EOF (b"")
-                # Prevents false CUVID->CPU demotion & _attempted poisoning!
-                with self._proc_lock:
-                    if proc.pid is not None and proc.pid in self._killed_pids:
-                        aborted = True
-                with self._cache_lock:
-                    if self._stop_flag or self._generation != gen:
-                        aborted = True
-
+                        if 0 <= idx < total:
+                            self._store_fine_frame(idx, jpg, gen)
                 if aborted and proc.poll() is None:
                     proc.kill()
-                flush_pending()
-                rc = proc.wait()
+                proc.wait()
             finally:
                 with self._proc_lock:
                     if proc.pid is not None:
                         self._killed_pids.discard(proc.pid)
-                    self._active_proc_meta.pop(proc, None)
+                    if self._fine_proc is proc:
+                        self._fine_proc = None
+        return not aborted
 
-        return (not aborted and rc == 0 and emitted > 0), aborted, emitted
+    def _fine_loop(self) -> None:
+        container = None
+        stream = None
+        opened_gen = -1
 
-    def _kf_worker_loop(self) -> None:
-        """Dedicated thread streaming keyframes continuously forward with ahead-pacing."""
-        while True:
-            with self._cache_lock:
-                if self._stop_flag or self._file_path is None:
-                    return
-                gen = self._generation
-                kf_epoch = self._kf_epoch
-                center = self._target_center
-                direction = self._direction
-                total = self._total_frames
-                file_path = self._file_path
-                max_idx = max(0, total - 1)
-
-                if direction >= 0:
-                    candidates: list[tuple[int, int, bool]] = [
-                        (center, max_idx, True),
-                        (max(0, center - 2400), center, False),
-                    ]
-                else:
-                    candidates = [
-                        (max(0, center - 6000), center, False),
-                        (center, max_idx, True),
-                    ]
-
-                chosen: tuple[int, int, bool] | None = None
-                for lo, hi, is_cont in candidates:
-                    if hi - lo < 30:
-                        continue
-                    probe_end = min(hi, lo + 6000) if is_cont else hi
-                    probe = [
-                        lo + (probe_end - lo) * k // 8 for k in range(8)
-                    ]
-                    dense_covered = all(self._has_frame_locked(f) for f in probe)
-                    if dense_covered and not is_cont:
-                        continue
-                    if self._is_kf_range_covered_locked(lo, probe_end):
-                        continue
-                    chosen = (lo, hi, is_cont)
-                    break
-
-                if chosen is not None:
-                    self._kf_active_range = (chosen[0], chosen[1])
-
-            if chosen is None:
-                self._kf_wake.wait(timeout=0.5)
-                self._kf_wake.clear()
-                continue
-
-            kf_lo, kf_hi, is_cont = chosen
-            try:
-                ffmpeg_path, _ = ensure_ffmpeg_paths()
-                self._stream_keyframes_ffmpeg(
-                    ffmpeg_path,
-                    file_path,
-                    kf_lo,
-                    kf_hi,
-                    gen,
-                    kf_epoch,
-                    is_continuous=is_cont,
-                )
-            except Exception:
-                pass
-            finally:
-                with self._cache_lock:
-                    self._kf_active_range = None
-
-    def _worker_loop(self, worker_id: int) -> None:
-        if self._disk_backed and self._full_video:
-            self._startup_kf_ready.wait(timeout=0.5)
-        while True:
-            task = self._claim_next_task(worker_id)
-            if task is None:
-                with self._cache_lock:
+        try:
+            while True:
+                with self._lock:
                     if self._stop_flag or self._file_path is None:
                         return
-                self._wake_event.wait(timeout=0.5)
-                self._wake_event.clear()
-                continue
+                    target = self._fine_target
+                    if target is None:
+                        gen = self._generation
+                        file_path = self._file_path
+                    else:
+                        self._fine_target = None
+                        gen = self._generation
+                        my_epoch = self._fine_epoch
+                        fine_dir = self._fine_dir
+                        file_path = self._file_path
+                        fps = self._fps
+                        fps_str = self._fps_str
+                        total = self._total_frames
+                        out_w, out_h = self._scaled_dims_locked()
 
-            _kind, arg1, arg2, is_tier1, gen, epoch = task
-            try:
-                with self._cache_lock:
-                    if (
-                        self._stop_flag
-                        or self._generation != gen
-                        or self._file_path is None
-                    ):
-                        continue
-                    file_path = self._file_path
-                    is_full = self._full_video
-                    center = self._target_center
-                    hw_mode = self._hw_mode
+                if target is None:
+                    self._fine_wake.wait(timeout=0.5)
+                    self._fine_wake.clear()
+                    continue
 
-                ffmpeg_path, _ = ensure_ffmpeg_paths()
-                start_frame, count = arg1, arg2
-                chunk_lo = start_frame
-                chunk_hi = start_frame + count - 1
-                if not is_full:
-                    self._evict_outside_ram(center)
-
-                ok = False
-                aborted = False
-                # Hybrid GPU+CPU parallelism: Tier-1 starts immediately on CPU
-                # (~0.08s startup, no CUDA init wait); wider chunks use non-blocking
-                # GPU slot acquire so idle workers immediately run CPU in parallel!
-                got_gpu = False
-                if hw_mode == "cuvid" and is_tier1 == 0:
-                    got_gpu = _CUVID_SEMAPHORE.acquire(blocking=False)
-
-                if got_gpu:
-                    try:
-                        cmd_gpu = self._build_ffmpeg_dense_cmd(
-                            ffmpeg_path,
-                            file_path,
-                            start_frame,
-                            count,
-                            hw_mode="cuvid",
-                        )
-                        ok, aborted, _emitted = self._run_pipe_once(
-                            cmd_gpu,
-                            start_frame,
-                            count,
-                            1,
-                            gen,
-                            epoch,
-                            chunk_lo,
-                            chunk_hi,
-                        )
-                    finally:
-                        _CUVID_SEMAPHORE.release()
-
-                    if not ok and not aborted:
-                        with self._cache_lock:
-                            if self._hw_mode == "cuvid":
-                                self._hw_mode = "cpu"
-                        cmd_cpu = self._build_ffmpeg_dense_cmd(
-                            ffmpeg_path,
-                            file_path,
-                            start_frame,
-                            count,
-                            hw_mode="cpu",
-                        )
-                        ok, aborted, _emitted = self._run_pipe_once(
-                            cmd_cpu,
-                            start_frame,
-                            count,
-                            1,
-                            gen,
-                            epoch,
-                            chunk_lo,
-                            chunk_hi,
-                        )
+                if fine_dir >= 0:
+                    # Find first missing frame at or ahead of target (with small back cushion)
+                    with self._lock:
+                        start_lo = target
+                        search_hi = min(total - 1, target + 240)
+                        while start_lo <= search_hi and (
+                            start_lo in self._fine_frames
+                            or start_lo in self._scrub_frames
+                        ):
+                            start_lo += 1
+                        if start_lo > search_hi:
+                            start_lo = max(0, target - 16)
+                        elif start_lo == target and target > 0:
+                            start_lo = max(0, target - 16)
+                    primary = (start_lo, min(total - 1, max(start_lo, target) + 240))
+                    cushion = (max(0, target - 48), max(-1, target - 1))
+                    ranges_av: list[tuple[int, int, bool]] = [(primary[0], primary[1], True)]
+                    if cushion[1] >= cushion[0]:
+                        ranges_av.append((cushion[0], cushion[1], False))
+                    ranges_ff = [(max(0, target - 16), min(total - 1, target + 180))]
                 else:
-                    cmd_cpu = self._build_ffmpeg_dense_cmd(
-                        ffmpeg_path,
-                        file_path,
-                        start_frame,
-                        count,
-                        hw_mode="cpu",
-                    )
-                    ok, aborted, _emitted = self._run_pipe_once(
-                        cmd_cpu,
-                        start_frame,
-                        count,
-                        1,
-                        gen,
-                        epoch,
-                        chunk_lo,
-                        chunk_hi,
-                    )
+                    # Backward: find nearest missing frame walking backward from target
+                    with self._lock:
+                        miss_hi = target
+                        search_lo = max(0, target - 240)
+                        while miss_hi >= search_lo and (
+                            miss_hi in self._fine_frames
+                            or miss_hi in self._scrub_frames
+                        ):
+                            miss_hi -= 1
+                    if miss_hi < search_lo:
+                        continue
+                    b_lo = max(0, miss_hi - 239)
+                    b_hi = min(total - 1, miss_hi + 8)
+                    ranges_av = [(b_lo, b_hi, False)]
+                    ranges_ff = [(max(0, target - 200), min(total - 1, target + 16))]
 
-                if not aborted:
-                    with self._cache_lock:
-                        if self._generation == gen and not self._stop_flag:
-                            self._attempted.update(
-                                range(start_frame, start_frame + count)
-                            )
-                if not is_full:
-                    self._evict_outside_ram(center)
-            except Exception:
-                pass
-            finally:
-                with self._cache_lock:
-                    self._in_flight_chunks.pop(worker_id, None)
+                with self._lock:
+                    self._fine_active_dir = fine_dir
+                    self._fine_active_range = (ranges_av[0][0], ranges_av[0][1])
+                    self._fine_stream_cursor = ranges_av[0][0]
 
-    def _extract_sparse_sample(
-        self, ffmpeg_path: str, file_path: Path, frame_idx: int, gen: int
-    ) -> None:
-        with self._cache_lock:
-            if self._stop_flag or self._generation != gen:
-                return
-            fps = self._fps
-        sec = frame_idx / fps
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{sec:.6f}",
-            "-i",
-            str(file_path),
-            "-an",
-            "-sn",
-            "-dn",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=320:-2:flags=fast_bilinear",
-            "-c:v",
-            "mjpeg",
-            "-q:v",
-            "11",
-            "-f",
-            "image2pipe",
-            "pipe:1",
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                creationflags=_BG_CREATION_FLAGS,
-                timeout=6.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                s_idx = proc.stdout.find(b"\xff\xd8")
-                if s_idx != -1:
-                    e_idx = proc.stdout.find(b"\xff\xd9", s_idx + 2)
-                    if e_idx != -1:
-                        jpg = proc.stdout[s_idx : e_idx + 2]
-                        with self._cache_lock:
-                            if not self._stop_flag and self._generation == gen:
-                                self._sparse_frames[frame_idx] = jpg
-        except Exception:
-            return
-
-    def _sparse_loop(self) -> None:
-        # Staged startup: wait for opening keyframes + brief grace period
-        # so global moov-table seeks never starve initial Ctrl+Arrow scrubbing.
-        self._startup_kf_ready.wait(timeout=0.6)
-        if self._stop_event.wait(timeout=0.4):
-            return
-
-        with self._cache_lock:
-            if self._stop_flag or self._file_path is None:
-                return
-            file_path = self._file_path
-            total = self._total_frames
-            gen = self._generation
-
-        ffmpeg_path, _ = ensure_ffmpeg_paths()
-        sample_indices = _build_sparse_indices(total)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            futures = [
-                pool.submit(
-                    self._extract_sparse_sample, ffmpeg_path, file_path, idx, gen
-                )
-                for idx in sample_indices
-            ]
-            for fut in as_completed(futures):
                 try:
-                    fut.result()
+                    used_av = False
+                    if av is not None and cv2 is not None:
+                        try:
+                            if container is None or opened_gen != gen:
+                                if container is not None:
+                                    try:
+                                        container.close()
+                                    except Exception:
+                                        pass
+                                container = av.open(str(file_path))
+                                stream = container.streams.video[0]
+                                _set_av_auto_threads(stream)
+                                opened_gen = gen
+                            used_av = True
+                            for lo, hi, is_cont in ranges_av:
+                                ok = self._decode_fine_range_av(
+                                    container,
+                                    stream,
+                                    lo,
+                                    hi,
+                                    fps,
+                                    total,
+                                    out_w,
+                                    out_h,
+                                    gen,
+                                    my_epoch,
+                                    continuous_forward=is_cont,
+                                )
+                                if not ok:
+                                    break
+                        except Exception:
+                            used_av = False
+                            if container is not None:
+                                try:
+                                    container.close()
+                                except Exception:
+                                    pass
+                            container = None
+                            stream = None
+
+                    if not used_av:
+                        for lo, hi in ranges_ff:
+                            ok = self._decode_fine_range_ffmpeg(
+                                file_path,
+                                lo,
+                                hi,
+                                fps,
+                                fps_str,
+                                total,
+                                out_w,
+                                out_h,
+                                gen,
+                                my_epoch,
+                            )
+                            if not ok:
+                                break
+                finally:
+                    with self._lock:
+                        self._fine_active_range = None
+                        self._fine_active_dir = 0
+                        self._fine_stream_cursor = -1
+        finally:
+            if container is not None:
+                try:
+                    container.close()
                 except Exception:
                     pass
-                with self._cache_lock:
-                    if self._stop_flag or self._generation != gen:
-                        return
-
-        with self._cache_lock:
-            if self._generation == gen:
-                self._sparse_done = True

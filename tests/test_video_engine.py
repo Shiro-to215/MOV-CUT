@@ -1,4 +1,4 @@
-"""Automated verification for video probing, exact-frame export, disk frame store, stride API, and Latest-Wins cold decode."""
+"""Automated verification for video probing, exact-frame export, and 2-lane RAM frame cache."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +17,13 @@ from pathlib import Path
 from PIL import Image
 
 from backend.ffmpeg_locator import ensure_ffmpeg_paths
-from backend.frame_cache import FrameCache, _compute_window
+from backend.frame_cache import (
+    KIND_DRAG_MAP,
+    KIND_FINE,
+    KIND_SCRUB,
+    FrameCache,
+    _compute_window,
+)
 from backend.media_server import MediaServer
 from backend.video_engine import export_clip, parse_iso_datetime, probe_video
 
@@ -39,6 +44,39 @@ def _unpack_pack(raw: bytes) -> list[tuple[int, bytes]]:
         items.append((idx, raw[offset : offset + blen]))
         offset += blen
     return items
+
+
+def _read_stream_packets(
+    url: str,
+    stop_event: threading.Event,
+    out_list: list[tuple[int, int, int]],
+) -> None:
+    """Read chunked /stream endpoint and record (frame_idx, byte_len, kind)."""
+    import http.client
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.request("GET", f"{parsed.path}?{parsed.query}")
+        resp = conn.getresponse()
+        buf = bytearray()
+        while not stop_event.is_set():
+            chunk = resp.read1(65536)  # type: ignore[attr-defined]
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while len(buf) >= 9:
+                frame_idx, byte_len, kind = struct.unpack("<IIB", buf[:9])
+                if len(buf) < 9 + byte_len:
+                    break
+                del buf[: 9 + byte_len]
+                if frame_idx != 0xFFFFFFFF:
+                    out_list.append((frame_idx, byte_len, kind))
+    except Exception:
+        return
+    finally:
+        conn.close()
 
 
 def _ffprobe_inspect(path: str) -> dict:
@@ -175,12 +213,10 @@ class VideoEngineTest(unittest.TestCase):
 
             server = MediaServer()
             opener = _local_opener()
-            cache_dir: Path | None = None
             try:
-                token = server.register_video(str(src_mp4), total_frames=600, fps=60.0)
-                cache = server.get_cache(token, "fast")
-                self.assertIsNotNone(cache)
-                cache_dir = cache.cache_dir  # type: ignore[union-attr]
+                token = server.register_video(
+                    str(src_mp4), total_frames=600, fps=60.0, width=320, height=240, codec_name="h264"
+                )
                 req = urllib.request.Request(
                     f"{server.base_url}/video?token={token}",
                     headers={"Range": "bytes=0-1023"},
@@ -192,10 +228,7 @@ class VideoEngineTest(unittest.TestCase):
             finally:
                 server.stop()
 
-            if cache_dir is not None:
-                self.assertFalse(cache_dir.exists())
-
-    def test_disk_frame_cache_stride_sparse_stats_and_cleanup(self) -> None:
+    def test_two_lane_ram_cache_stream_fine_drag_map(self) -> None:
         ffmpeg_path, _ = ensure_ffmpeg_paths()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +239,7 @@ class VideoEngineTest(unittest.TestCase):
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=size=1280x720:rate=60:duration=20",
+                "testsrc=size=1280x720:rate=60:duration=12",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -221,482 +254,181 @@ class VideoEngineTest(unittest.TestCase):
 
             server = MediaServer()
             opener = _local_opener()
-            cache_dir: Path | None = None
+            stop_stream = threading.Event()
+            pushed: list[tuple[int, int, int]] = []
             try:
-                t_start = time.perf_counter()
                 token = server.register_video(
                     str(src_mp4),
-                    total_frames=1200,
+                    total_frames=720,
                     fps=60.0,
                     fps_str="60/1",
                     width=1280,
                     height=720,
                     codec_name="h264",
                 )
-                cache = server.get_cache(token, "fast")
+                cache = server.get_cache(token)
                 self.assertIsNotNone(cache)
-                cache_dir = cache.cache_dir  # type: ignore[union-attr]
-                self.assertIsNotNone(cache_dir)
-                self.assertTrue(cache_dir.exists())
+                assert cache is not None
+                self.assertEqual(cache.scrub_step, 5)  # 60fps -> scrub_step=5
 
-                with opener.open(
-                    f"{server.base_url}/prefetch?token={token}&center=600&dir=1&stride=20",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
+                stream_thread = threading.Thread(
+                    target=_read_stream_packets,
+                    args=(f"{server.base_url}/stream?token={token}", stop_stream, pushed),
+                    daemon=True,
+                )
+                stream_thread.start()
 
-                # Wait for all 1200 frames to populate in disk store
-                batch_items: list[tuple[int, bytes]] = []
-                deadline = time.perf_counter() + 15.0
+                # Wait for scrub stream (720/5 = 144 frames) and drag map to populate
+                deadline = time.perf_counter() + 12.0
+                stats: dict = {}
                 while time.perf_counter() < deadline:
                     with opener.open(
-                        f"{server.base_url}/frames_batch?token={token}&start=0&count=1200",
+                        f"{server.base_url}/cache_stats?token={token}",
                         timeout=5,
                     ) as resp:
-                        self.assertEqual(resp.status, 200)
-                        raw = resp.read()
-                    items = _unpack_pack(raw)
-                    if len(items) >= 1150:
-                        batch_items = items
+                        stats = json.loads(resp.read().decode("utf-8"))
+                    if stats["scrub_count"] >= 140 and stats["drag_count"] >= 10:
                         break
-                    time.sleep(0.05)
+                    time.sleep(0.1)
 
-                elapsed_s = time.perf_counter() - t_start
-                fps_throughput = len(batch_items) / max(0.001, elapsed_s)
-                print(
-                    f"\n[DiskFrameStore Benchmark] {len(batch_items)} frames (720p -> 320px color) in {elapsed_s:.2f}s = {fps_throughput:.0f} f/s"
-                )
-                self.assertGreaterEqual(len(batch_items), 1150)
+                self.assertGreaterEqual(stats["scrub_count"], 140)
+                self.assertEqual(stats["scrub_step"], 5)
+                self.assertGreaterEqual(stats["drag_count"], 10)
+                self.assertGreater(stats["ram_bytes"], 0)
+                self.assertIsInstance(stats.get("cached_ranges"), list)
+                self.assertGreaterEqual(len(stats["cached_ranges"]), 1)
+                self.assertEqual(stats["cached_ranges"][0][0], 0)
+                self.assertGreaterEqual(stats["cached_ranges"][0][1], 690)
 
-                # Verify 320px color JPEG output
-                sample_idx, sample_jpg = batch_items[0]
-                self.assertGreaterEqual(sample_idx, 0)
-                with Image.open(io.BytesIO(sample_jpg)) as im:
+                # Verify pushed stream received scrub and drag map frames
+                scrub_pushed = [p for p in pushed if p[2] == KIND_SCRUB]
+                drag_pushed = [p for p in pushed if p[2] == KIND_DRAG_MAP]
+                self.assertGreaterEqual(len(scrub_pushed), 100)
+                self.assertGreaterEqual(len(drag_pushed), 10)
+
+                # Verify /frames_stride on 5f grid
+                with opener.open(
+                    f"{server.base_url}/frames_stride?token={token}&start=0&step=10&count=20",
+                    timeout=5,
+                ) as resp:
+                    stride_items = _unpack_pack(resp.read())
+                self.assertEqual(len(stride_items), 20)
+                self.assertEqual([f for f, _ in stride_items[:4]], [0, 10, 20, 30])
+
+                # Verify JPEG is 320x180 RGB color
+                with Image.open(io.BytesIO(stride_items[0][1])) as im:
                     self.assertEqual(im.size, (320, 180))
                     self.assertEqual(im.mode, "RGB")
 
-                # Verify single-frame disk cache hit latency < 5ms
-                t0 = time.perf_counter()
-                hit_bytes = cache.get_frame(600)  # type: ignore[union-attr]
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertIsNotNone(hit_bytes)
-                self.assertLess(elapsed_ms, 5.0)
-
-                # Verify /frames_stride with step=20 and step=-20 (< 20ms)
-                t_stride = time.perf_counter()
+                # Verify /fine decodes exact non-grid frame (e.g. 203) and pushes it
                 with opener.open(
-                    f"{server.base_url}/frames_stride?token={token}&start=100&step=20&count=40",
+                    f"{server.base_url}/fine?token={token}&frame=203",
                     timeout=5,
                 ) as resp:
                     self.assertEqual(resp.status, 200)
-                    stride_items = _unpack_pack(resp.read())
-                stride_ms = (time.perf_counter() - t_stride) * 1000.0
-                print(
-                    f"[Stride API] step=20 count=40 returned {len(stride_items)} frames in {stride_ms:.2f}ms"
-                )
-                self.assertGreaterEqual(len(stride_items), 38)
-                self.assertEqual([f for f, _ in stride_items[:4]], [100, 120, 140, 160])
-                self.assertLess(stride_ms, 50.0)
 
-                with opener.open(
-                    f"{server.base_url}/frames_stride?token={token}&start=800&step=-20&count=40",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-                    back_items = _unpack_pack(resp.read())
-                self.assertGreaterEqual(len(back_items), 38)
-                self.assertEqual([f for f, _ in back_items[:4]], [800, 780, 760, 740])
-
-                # Verify /sparse_map finishes and spans the timeline
-                sparse_done = False
-                sparse_items: list[tuple[int, bytes]] = []
-                deadline = time.perf_counter() + 10.0
+                deadline = time.perf_counter() + 5.0
+                got_fine = False
                 while time.perf_counter() < deadline:
-                    with opener.open(
-                        f"{server.base_url}/sparse_map?token={token}",
-                        timeout=5,
-                    ) as resp:
-                        self.assertEqual(resp.status, 200)
-                        sparse_done = resp.headers.get("X-Sparse-Done") == "1"
-                        sparse_items = _unpack_pack(resp.read())
-                    if sparse_done:
-                        break
-                    time.sleep(0.1)
-                self.assertTrue(sparse_done)
-                self.assertGreaterEqual(len(sparse_items), 16)
-                self.assertEqual(sparse_items[0][0], 0)
-
-                # Verify /cache_stats endpoint
-                with opener.open(
-                    f"{server.base_url}/cache_stats?token={token}&quality=fast",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-                    stats = json.loads(resp.read().decode("utf-8"))
-                self.assertGreaterEqual(stats["cached_count"], 1150)
-                self.assertEqual(stats["total_frames"], 1200)
-                self.assertGreater(stats["disk_bytes"], 0)
-                self.assertIn(stats["hw_accel"], ("cuvid", "d3d11va", "cpu"))
-
-                # Verify original-quality cache stays lazy until requested
-                hq_cache = server.get_cache(token, quality="original")
-                self.assertIsNotNone(hq_cache)
-                self.assertEqual(len(hq_cache.get_cached_batch(0, 240)), 0)  # type: ignore[union-attr]
-
-                with opener.open(
-                    f"{server.base_url}/prefetch?token={token}&center=100&quality=original",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-
-                hq_items: list[tuple[int, bytes]] = []
-                deadline = time.perf_counter() + 10.0
-                while time.perf_counter() < deadline:
-                    with opener.open(
-                        f"{server.base_url}/frames_batch?token={token}&start=80&count=40&quality=original",
-                        timeout=5,
-                    ) as resp:
-                        self.assertEqual(resp.status, 200)
-                        items = _unpack_pack(resp.read())
-                    if len(items) >= 35:
-                        hq_items = items
+                    if any(p[0] == 203 and p[2] == KIND_FINE for p in pushed):
+                        got_fine = True
                         break
                     time.sleep(0.05)
+                self.assertTrue(got_fine, "Expected fine frame 203 pushed over /stream")
 
-                self.assertGreaterEqual(len(hq_items), 35)
-                with Image.open(io.BytesIO(hq_items[0][1])) as hq_im:
-                    self.assertEqual(hq_im.size, (1280, 720))
-                    self.assertEqual(hq_im.mode, "RGB")
-
-                # Verify /release frees HQ RAM cache immediately
+                # Verify /frame returns JPEG directly
                 with opener.open(
-                    f"{server.base_url}/release?token={token}&quality=original",
+                    f"{server.base_url}/frame?token={token}&frame=203",
                     timeout=5,
                 ) as resp:
                     self.assertEqual(resp.status, 200)
-                self.assertEqual(len(hq_cache.get_cached_batch(0, 240)), 0)  # type: ignore[union-attr]
+                    jpg = resp.read()
+                self.assertTrue(jpg.startswith(b"\xff\xd8"))
+
+                # Verify /drag_map returns sorted items
+                with opener.open(
+                    f"{server.base_url}/drag_map?token={token}",
+                    timeout=5,
+                ) as resp:
+                    dm = _unpack_pack(resp.read())
+                self.assertGreaterEqual(len(dm), 10)
+                idxs = [i for i, _ in dm]
+                self.assertEqual(idxs, sorted(idxs))
             finally:
+                stop_stream.set()
                 server.stop()
 
-            # Verify temp disk cache directory was automatically deleted on stop()
-            self.assertIsNotNone(cache_dir)
-            self.assertFalse(cache_dir.exists())
-
-    def test_latest_wins_cold_decode_no_rollback(self) -> None:
+    def test_240fps_scrub_step_10_and_no_self_kill(self) -> None:
         ffmpeg_path, _ = ensure_ffmpeg_paths()
 
         with tempfile.TemporaryDirectory() as tmp:
-            src_mp4 = Path(tmp) / "cold_test.mp4"
+            src_mp4 = Path(tmp) / "fps240.mp4"
             gen_cmd = [
                 ffmpeg_path,
                 "-y",
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=size=640x360:rate=30:duration=10",
+                "testsrc=size=640x360:rate=240:duration=2",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-pix_fmt",
                 "yuv420p",
-                "-r",
-                "30",
                 str(src_mp4),
             ]
             subprocess.run(gen_cmd, capture_output=True, check=True)
 
-            cache = FrameCache(
-                max_dim=320,
-                grayscale=False,
-                disk_backed=True,
-                full_video=False,
-                auto_start=False,
-            )
+            cache = FrameCache(max_dim=320, jpeg_qscale=11, auto_start=False)
             cache.open(
                 src_mp4,
-                total_frames=300,
-                fps=30.0,
-                fps_str="30/1",
+                total_frames=480,
+                fps=240.0,
+                fps_str="240/1",
                 width=640,
                 height=360,
                 codec_name="h264",
             )
-            cache_dir = cache.cache_dir
             try:
-                # Set target center far from cold probes
-                cache.request_center(250, direction=1, stride=20)
-                results: list[bytes | None] = []
-                lock = threading.Lock()
+                self.assertEqual(cache.scrub_step, 10)
+                # Verify discontinuous range merging on 10f grid
+                gen = cache._generation  # noqa: SLF001
+                cache._store_scrub_frame(0, b"a", gen)  # noqa: SLF001
+                cache._store_scrub_frame(10, b"b", gen)  # noqa: SLF001
+                cache._store_scrub_frame(40, b"c", gen)  # noqa: SLF001
+                cache._store_scrub_frame(50, b"d", gen)  # noqa: SLF001
+                self.assertEqual(
+                    cache.get_stats()["cached_ranges"],
+                    [[0, 19], [40, 59]],
+                )
+                # Bridge the gap (20, 30) and confirm single merged range
+                cache._store_scrub_frame(30, b"e", gen)  # noqa: SLF001
+                cache._store_scrub_frame(20, b"f", gen)  # noqa: SLF001
+                self.assertEqual(cache.get_stats()["cached_ranges"], [[0, 59]])
+                # Simulate active forward stream ahead of cursor
+                cache._stream_dir = 1  # noqa: SLF001
+                cache._stream_start = 0  # noqa: SLF001
+                cache._stream_cursor = 200  # noqa: SLF001
+                cache._stream_started_at = time.monotonic()  # noqa: SLF001
+                epoch_before = cache._scrub_epoch  # noqa: SLF001
+                cache.request_motion(180, direction=1, stride=20, is_dragging=False)
+                self.assertEqual(cache._scrub_epoch, epoch_before)  # noqa: SLF001
 
-                def fetch_cold(f: int) -> None:
-                    data = cache.get_frame(f)
-                    with lock:
-                        results.append(data)
+                # Verify directional fine requests inside active range do NOT self-cancel
+                cache._fine_active_dir = 1  # noqa: SLF001
+                cache._fine_active_range = (100, 340)  # noqa: SLF001
+                cache._fine_stream_cursor = 180  # noqa: SLF001
+                fine_epoch_before = cache._fine_epoch  # noqa: SLF001
+                for f in (120, 121, 122, 130, 145):
+                    cache.request_fine(f, direction=1)
+                self.assertEqual(cache._fine_epoch, fine_epoch_before)  # noqa: SLF001
 
-                t0 = time.perf_counter()
-                threads = [
-                    threading.Thread(target=fetch_cold, args=(idx,))
-                    for idx in (10, 25, 40, 55, 70, 85, 100, 115)
-                ]
-                for th in threads:
-                    th.start()
-                    time.sleep(0.005)
-                for th in threads:
-                    th.join(timeout=6.0)
-                elapsed = time.perf_counter() - t0
-
-                self.assertEqual(len(results), 8)
-                self.assertTrue(any(r is not None for r in results))
-                self.assertLess(elapsed, 6.0)
-                # Ensure get_frame did NOT roll back target_center
-                self.assertEqual(cache._target_center, 250)  # noqa: SLF001
+                # Backward flip outside active dir DOES switch epoch cleanly
+                cache.request_fine(144, direction=-1)
+                self.assertEqual(cache._fine_epoch, fine_epoch_before + 1)  # noqa: SLF001
             finally:
                 cache.close()
-
-            self.assertIsNotNone(cache_dir)
-            self.assertFalse(cache_dir.exists())
-
-    def test_drag_jump_then_stride20_express_boost(self) -> None:
-        ffmpeg_path, _ = ensure_ffmpeg_paths()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_mp4 = Path(tmp) / "jump_test.mp4"
-            gen_cmd = [
-                ffmpeg_path,
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=1280x720:rate=60:duration=20",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-pix_fmt",
-                "yuv420p",
-                "-r",
-                "60",
-                str(src_mp4),
-            ]
-            subprocess.run(gen_cmd, capture_output=True, check=True)
-
-            server = MediaServer()
-            opener = _local_opener()
-            cache_dir: Path | None = None
-            try:
-                token = server.register_video(
-                    str(src_mp4),
-                    total_frames=1200,
-                    fps=60.0,
-                    fps_str="60/1",
-                    width=1280,
-                    height=720,
-                    codec_name="h264",
-                )
-                cache = server.get_cache(token, "fast")
-                self.assertIsNotNone(cache)
-                cache_dir = cache.cache_dir  # type: ignore[union-attr]
-
-                # Let initial prefetch start at frame 0 briefly, then drag-jump to 700 + Ctrl+Arrow (stride=20)
-                time.sleep(0.08)
-                t0 = time.perf_counter()
-                with opener.open(
-                    f"{server.base_url}/prefetch?token={token}&center=700&dir=1&stride=20",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-
-                deadline = time.perf_counter() + 1.5
-                items: list[tuple[int, bytes]] = []
-                while time.perf_counter() < deadline:
-                    with opener.open(
-                        f"{server.base_url}/frames_stride?token={token}&start=700&step=20&count=25",
-                        timeout=5,
-                    ) as resp:
-                        self.assertEqual(resp.status, 200)
-                        items = _unpack_pack(resp.read())
-                    if len(items) >= 24:
-                        break
-                    time.sleep(0.03)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                print(
-                    f"[Drag-Jump Stride-20 Boost] {len(items)}/25 frames (700..1180) ready in {elapsed_ms:.0f}ms"
-                )
-                self.assertGreaterEqual(len(items), 24)
-                self.assertEqual([f for f, _ in items[:4]], [700, 720, 740, 760])
-                self.assertLess(elapsed_ms, 1500.0)
-            finally:
-                server.stop()
-
-            if cache_dir is not None:
-                self.assertFalse(cache_dir.exists())
-
-    def test_keyframe_express_stream_240fps_hevc_and_pacer(self) -> None:
-        ffmpeg_path, _ = ensure_ffmpeg_paths()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_mp4 = Path(tmp) / "hevc_240.mp4"
-            gen_cmd = [
-                ffmpeg_path,
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=1280x720:rate=240:duration=4",
-                "-c:v",
-                "libx265",
-                "-preset",
-                "ultrafast",
-                "-x265-params",
-                "keyint=30:min-keyint=30:bframes=0:log-level=error",
-                "-pix_fmt",
-                "yuv420p",
-                str(src_mp4),
-            ]
-            subprocess.run(gen_cmd, capture_output=True, check=True)
-
-            server = MediaServer()
-            opener = _local_opener()
-            cache_dir: Path | None = None
-            try:
-                token = server.register_video(
-                    str(src_mp4),
-                    total_frames=960,
-                    fps=240.0,
-                    fps_str="240/1",
-                    width=1280,
-                    height=720,
-                    codec_name="hevc",
-                )
-                cache = server.get_cache(token, "fast")
-                self.assertIsNotNone(cache)
-                cache_dir = cache.cache_dir  # type: ignore[union-attr]
-
-                t0 = time.perf_counter()
-                # Explicitly use stride=1 (drag release without pressing Ctrl/Shift!)
-                with opener.open(
-                    f"{server.base_url}/prefetch?token={token}&center=200&dir=1&stride=1",
-                    timeout=5,
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-
-                kf_items: list[tuple[int, bytes]] = []
-                deadline = time.perf_counter() + 1.5
-                while time.perf_counter() < deadline:
-                    with opener.open(
-                        f"{server.base_url}/keyframes_range?token={token}&start=200&end=959&limit=100",
-                        timeout=5,
-                    ) as resp:
-                        self.assertEqual(resp.status, 200)
-                        kf_items = _unpack_pack(resp.read())
-                    if len(kf_items) >= 10:
-                        break
-                    time.sleep(0.05)
-
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                print(
-                    f"[HEVC 240fps Dedicated KF Thread (stride=1)] {len(kf_items)} keyframes in range [200..959] in {elapsed_ms:.0f}ms"
-                )
-                self.assertGreaterEqual(len(kf_items), 10)
-                self.assertLess(elapsed_ms, 1500.0)
-                kf_indices = [f for f, _ in kf_items]
-                self.assertEqual(kf_indices, sorted(kf_indices))
-
-                # Non-discarding cold decode pacer check
-                active_res = cache.get_frame(512)  # type: ignore[union-attr]
-                self.assertIsNotNone(active_res)
-            finally:
-                server.stop()
-
-            if cache_dir is not None:
-                self.assertFalse(cache_dir.exists())
-
-    def test_killed_worker_marks_aborted_no_cuvid_demote_no_attempted_poison(
-        self,
-    ) -> None:
-        ffmpeg_path, _ = ensure_ffmpeg_paths()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            src_mp4 = Path(tmp) / "kill_test.mp4"
-            gen_cmd = [
-                ffmpeg_path,
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=1280x720:rate=60:duration=20",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-pix_fmt",
-                "yuv420p",
-                "-r",
-                "60",
-                str(src_mp4),
-            ]
-            subprocess.run(gen_cmd, capture_output=True, check=True)
-
-            cache = FrameCache(
-                max_dim=320,
-                grayscale=False,
-                disk_backed=True,
-                full_video=True,
-                auto_start=False,
-            )
-            cache.open(
-                src_mp4,
-                total_frames=1200,
-                fps=60.0,
-                fps_str="60/1",
-                width=1280,
-                height=720,
-                codec_name="h264",
-            )
-            cache_dir = cache.cache_dir
-            try:
-                # Simulate a worker using cuvid mode being killed externally mid-read
-                cache._hw_mode = "cuvid"  # noqa: SLF001
-                cmd_cpu = cache._build_ffmpeg_dense_cmd(  # noqa: SLF001
-                    ffmpeg_path, src_mp4, 0, 1200, hw_mode="cpu"
-                )
-                result: list[tuple[bool, bool, int]] = []
-
-                def run_pipe() -> None:
-                    res = cache._run_pipe_once(  # noqa: SLF001
-                        cmd_cpu, 0, 1200, 1, cache._generation, 0, 0, 1199  # noqa: SLF001
-                    )
-                    result.append(res)
-
-                th = threading.Thread(target=run_pipe)
-                th.start()
-                deadline = time.perf_counter() + 2.0
-                while not cache._active_proc_meta and time.perf_counter() < deadline:  # noqa: SLF001
-                    time.sleep(0.01)
-                cache._terminate_procs(keep_near_center=None)  # noqa: SLF001
-                th.join(timeout=3.0)
-
-                self.assertEqual(len(result), 1)
-                ok, aborted, _emitted = result[0]
-                self.assertFalse(ok)
-                self.assertTrue(aborted)
-                # Must NOT poison _attempted or demote _hw_mode on external kill
-                self.assertEqual(len(cache._attempted), 0)  # noqa: SLF001
-                self.assertEqual(cache._hw_mode, "cuvid")  # noqa: SLF001
-
-                # Verify smooth forward stepping spares ahead in-flight chunks
-                cache._anchor_center = 0  # noqa: SLF001
-                cache._in_flight_chunks[0] = (400, 1199)  # noqa: SLF001
-                epoch_before = cache._priority_epoch  # noqa: SLF001
-                cache.request_center(500, direction=1, stride=20)
-                self.assertEqual(cache._priority_epoch, epoch_before)  # noqa: SLF001
-                self.assertEqual(cache._anchor_center, 500)  # noqa: SLF001
-            finally:
-                cache.close()
-
-            if cache_dir is not None:
-                self.assertFalse(cache_dir.exists())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ interface TimelineDeckProps {
   presets: WindowPreset[];
   selectedPresetId: string;
   viewportStartSec: number;
+  cachedRanges: Array<[number, number]>;
   onSelectPreset: (presetId: string) => void;
   onChangeViewportStart: (startSec: number) => void;
   onSeekFrame: (frame: number, isDragging?: boolean) => void;
@@ -54,6 +55,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
   presets,
   selectedPresetId,
   viewportStartSec,
+  cachedRanges,
   onSelectPreset,
   onChangeViewportStart,
   onSeekFrame,
@@ -472,6 +474,26 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
             })}
         </div>
 
+        {video && cachedRanges.length > 0 && (
+          <div className="timeline-buffer-track" aria-hidden="true">
+            {cachedRanges.map(([lo, hi]) => {
+              const startSec = frameToSeconds(lo, fps);
+              const endSec = frameToSeconds(hi + 1, fps);
+              if (endSec < visStart || startSec > visEnd) return null;
+              const leftPct = Math.max(0, secToPct(startSec));
+              const rightPct = Math.min(100, secToPct(endSec));
+              const widthPct = Math.max(0.15, rightPct - leftPct);
+              return (
+                <div
+                  key={`${lo}-${hi}`}
+                  className="timeline-buffer-seg"
+                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                />
+              );
+            })}
+          </div>
+        )}
+
         {video && playheadVisible && (
           <div className="playhead-needle" style={{ left: `${playheadPct}%` }}>
             <div className="playhead-cap" />
@@ -488,6 +510,22 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
           onPointerUp={handleOverviewPointerUp}
           title="全体マップ（ドラッグして表示範囲を移動）"
         >
+          <div className="overview-buffer-track" aria-hidden="true">
+            {cachedRanges.map(([lo, hi]) => {
+              const left = (frameToSeconds(lo, fps) / durationSec) * 100;
+              const right = (frameToSeconds(hi + 1, fps) / durationSec) * 100;
+              return (
+                <div
+                  key={`${lo}-${hi}`}
+                  className="overview-buffer-seg"
+                  style={{
+                    left: `${Math.max(0, left)}%`,
+                    width: `${Math.max(0.15, Math.min(100, right) - Math.max(0, left))}%`,
+                  }}
+                />
+              );
+            })}
+          </div>
           {clips.map((clip) => {
             const left = (frameToSeconds(clip.startFrame, fps) / durationSec) * 100;
             const right =
