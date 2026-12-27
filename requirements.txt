@@ -1,3 +1,4 @@
 pywebview>=5.0
 static-ffmpeg>=2.7
 opencv-python>=4.8
+av>=13.0
