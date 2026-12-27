@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -76,6 +77,16 @@ class Api:
         info["prefetch_url_template"] = f"{base}/prefetch?token={token}&center={{center}}"
         info["batch_url_template"] = (
             f"{base}/frames_batch?token={token}&start={{start}}&count={{count}}"
+        )
+        info["stride_url_template"] = (
+            f"{base}/frames_stride?token={token}&start={{start}}&step={{step}}&count={{count}}"
+        )
+        info["sparse_url"] = f"{base}/sparse_map?token={token}"
+        info["keyframes_url_template"] = (
+            f"{base}/keyframes_range?token={token}&start={{start}}&end={{end}}"
+        )
+        info["stats_url_template"] = (
+            f"{base}/cache_stats?token={token}&quality={{quality}}"
         )
         info["release_url_template"] = (
             f"{base}/release?token={token}&quality={{quality}}"
@@ -243,6 +254,7 @@ def launch() -> None:
     ensure_ffmpeg_paths()
     media_server = MediaServer()
     media_server.start()
+    atexit.register(media_server.stop)
     api = Api(media_server)
     entry = _resolve_frontend_entry()
 

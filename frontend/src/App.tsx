@@ -46,6 +46,7 @@ export const App: React.FC = () => {
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [previewQuality, setPreviewQuality] = useState<PreviewQuality>('fast');
+  const [autoHqOnStop, setAutoHqOnStop] = useState(true);
 
   const [selectedPresetId, setSelectedPresetId] = useState('full');
   const [viewportStartSec, setViewportStartSec] = useState(0);
@@ -59,6 +60,12 @@ export const App: React.FC = () => {
   const currentFrameRef = useRef<number>(0);
   const pendingFrameRef = useRef<number | null>(null);
   const rafFrameSyncRef = useRef<number | null>(null);
+  const pendingHandleUpdateRef = useRef<{
+    clipId: string;
+    startFrame: number;
+    endFrame: number;
+  } | null>(null);
+  const rafHandleSyncRef = useRef<number | null>(null);
 
   const maxFrame = video ? Math.max(0, video.total_frames - 1) : 0;
   const fps = video?.fps ?? 30;
@@ -119,14 +126,17 @@ export const App: React.FC = () => {
       if (rafFrameSyncRef.current !== null) {
         cancelAnimationFrame(rafFrameSyncRef.current);
       }
+      if (rafHandleSyncRef.current !== null) {
+        cancelAnimationFrame(rafHandleSyncRef.current);
+      }
     };
   }, []);
 
   const seekFrameImmediate = useCallback(
-    (frame: number) => {
+    (frame: number, delta?: number, isDragging?: boolean) => {
       const clamped = clampFrame(frame, maxFrame);
       currentFrameRef.current = clamped;
-      videoStageRef.current?.paintFrameImmediate(clamped);
+      videoStageRef.current?.paintFrameImmediate(clamped, delta, isDragging);
       scheduleFrameStateSync(clamped);
     },
     [maxFrame, scheduleFrameStateSync]
@@ -149,7 +159,7 @@ export const App: React.FC = () => {
       setIsPlaying(false);
       const next = clampFrame(currentFrameRef.current + delta, maxFrame);
       currentFrameRef.current = next;
-      videoStageRef.current?.paintFrameImmediate(next);
+      videoStageRef.current?.paintFrameImmediate(next, delta);
       scheduleFrameStateSync(next);
     },
     [video, maxFrame, scheduleFrameStateSync]
@@ -163,6 +173,26 @@ export const App: React.FC = () => {
 
   const handlePlaybackEnd = useCallback(() => {
     setIsPlaying(false);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    setIsPlaying((p) => !p);
+  }, []);
+
+  const handleToggleAutoHqOnStop = useCallback(() => {
+    setAutoHqOnStop((v) => !v);
+  }, []);
+
+  const handleTimelineSeekFrame = useCallback(
+    (f: number, isDragging?: boolean) => {
+      setIsPlaying(false);
+      seekFrameImmediate(f, undefined, isDragging);
+    },
+    [seekFrameImmediate]
+  );
+
+  const handleTimelineSeekSettled = useCallback((f: number) => {
+    videoStageRef.current?.notifySeekSettled(f);
   }, []);
 
   const handleSelectVideo = useCallback(async () => {
@@ -415,20 +445,41 @@ export const App: React.FC = () => {
           const target = st.clips.find((c) => c.id === st.selectedClipId);
           if (target) {
             setIsPlaying(false);
+            const cur =
+              pendingHandleUpdateRef.current?.clipId === target.id
+                ? pendingHandleUpdateRef.current
+                : {
+                    clipId: target.id,
+                    startFrame: target.startFrame,
+                    endFrame: target.endFrame,
+                  };
+            let nextStart = cur.startFrame;
+            let nextEnd = cur.endFrame;
             if (st.focusedHandle === 'in') {
-              const nextStart = Math.max(
-                0,
-                Math.min(target.endFrame, target.startFrame + delta)
-              );
-              st.seekFrameImmediate(nextStart);
-              st.handleUpdateClipRange(target.id, nextStart, target.endFrame);
+              nextStart = Math.max(0, Math.min(cur.endFrame, cur.startFrame + delta));
+              st.seekFrameImmediate(nextStart, delta);
             } else {
-              const nextEnd = Math.min(
-                st.maxFrame,
-                Math.max(target.startFrame, target.endFrame + delta)
-              );
-              st.seekFrameImmediate(nextEnd);
-              st.handleUpdateClipRange(target.id, target.startFrame, nextEnd);
+              nextEnd = Math.min(st.maxFrame, Math.max(cur.startFrame, cur.endFrame + delta));
+              st.seekFrameImmediate(nextEnd, delta);
+            }
+            pendingHandleUpdateRef.current = {
+              clipId: target.id,
+              startFrame: nextStart,
+              endFrame: nextEnd,
+            };
+            if (rafHandleSyncRef.current === null) {
+              rafHandleSyncRef.current = requestAnimationFrame(() => {
+                rafHandleSyncRef.current = null;
+                const p = pendingHandleUpdateRef.current;
+                pendingHandleUpdateRef.current = null;
+                if (p) {
+                  keyStateRef.current.handleUpdateClipRange(
+                    p.clipId,
+                    p.startFrame,
+                    p.endFrame
+                  );
+                }
+              });
             }
             return;
           }
@@ -507,9 +558,11 @@ export const App: React.FC = () => {
             currentFrame={currentFrame}
             isPlaying={isPlaying}
             previewQuality={previewQuality}
+            autoHqOnStop={autoHqOnStop}
             onFrameSync={handleFrameSyncFromPlayback}
             onPlaybackEnd={handlePlaybackEnd}
             onSelectVideo={handleSelectVideo}
+            onWheelStep={stepFramesFast}
           />
 
           <TransportBar
@@ -518,10 +571,12 @@ export const App: React.FC = () => {
             currentFrame={currentFrame}
             isPlaying={isPlaying}
             previewQuality={previewQuality}
+            autoHqOnStop={autoHqOnStop}
             hasSelectedClip={Boolean(selectedClipId)}
-            onTogglePlay={() => setIsPlaying((p) => !p)}
+            onTogglePlay={handleTogglePlay}
             onStepFrames={stepFramesFast}
             onChangePreviewQuality={setPreviewQuality}
+            onToggleAutoHqOnStop={handleToggleAutoHqOnStop}
             onSetInFromPlayhead={handleSetInFromPlayhead}
             onSetOutFromPlayhead={handleSetOutFromPlayhead}
             onNewCrop={handleNewCrop}
@@ -538,10 +593,9 @@ export const App: React.FC = () => {
             viewportStartSec={viewportStartSec}
             onSelectPreset={handleSelectPreset}
             onChangeViewportStart={setViewportStartSec}
-            onSeekFrame={(f) => {
-              setIsPlaying(false);
-              seekFrameImmediate(f);
-            }}
+            onSeekFrame={handleTimelineSeekFrame}
+            onSeekSettled={handleTimelineSeekSettled}
+            onStepFrames={stepFramesFast}
             onSelectClip={handleSelectClip}
             onFocusHandle={setFocusedHandle}
             onUpdateClipRange={handleUpdateClipRange}

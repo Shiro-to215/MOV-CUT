@@ -19,7 +19,20 @@ export interface VideoInfo {
   frame_url_template: string;
   prefetch_url_template: string;
   batch_url_template: string;
+  stride_url_template?: string;
+  sparse_url?: string;
+  keyframes_url_template?: string;
+  stats_url_template?: string;
   release_url_template?: string;
+}
+
+export interface CacheStats {
+  cachedCount: number;
+  totalFrames: number;
+  sparseCount: number;
+  sparseDone: boolean;
+  diskBytes: number;
+  hwAccel: string;
 }
 
 export interface Clip {

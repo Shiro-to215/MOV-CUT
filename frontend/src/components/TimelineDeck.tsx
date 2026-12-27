@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { Clip, HandleFocus, VideoInfo, WindowPreset } from '../types/video';
 import {
   clampFrame,
@@ -18,7 +18,9 @@ interface TimelineDeckProps {
   viewportStartSec: number;
   onSelectPreset: (presetId: string) => void;
   onChangeViewportStart: (startSec: number) => void;
-  onSeekFrame: (frame: number) => void;
+  onSeekFrame: (frame: number, isDragging?: boolean) => void;
+  onSeekSettled?: (frame: number) => void;
+  onStepFrames: (delta: number) => void;
   onSelectClip: (clipId: string) => void;
   onFocusHandle: (handle: HandleFocus) => void;
   onUpdateClipRange: (
@@ -43,7 +45,7 @@ function chooseTickStep(spanSec: number): { minor: number; majorEvery: number } 
   return { minor: step, majorEvery: 2 };
 }
 
-export const TimelineDeck: React.FC<TimelineDeckProps> = ({
+export const TimelineDeck: React.FC<TimelineDeckProps> = React.memo(({
   video,
   clips,
   selectedClipId,
@@ -55,6 +57,8 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
   onSelectPreset,
   onChangeViewportStart,
   onSeekFrame,
+  onSeekSettled,
+  onStepFrames,
   onSelectClip,
   onFocusHandle,
   onUpdateClipRange,
@@ -62,7 +66,17 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const overviewRef = useRef<HTMLDivElement | null>(null);
   const dragModeRef = useRef<DragMode>(null);
+  const pendingDragRef = useRef<{ clientX: number; mode: DragMode } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const overviewDragRef = useRef<{ offsetRatio: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+      }
+    };
+  }, []);
 
   const fps = video?.fps ?? 30;
   const durationSec = video ? Math.max(0.1, video.duration) : 10;
@@ -102,7 +116,7 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
     const frame = clientXToFrame(clientX);
 
     if (mode.kind === 'playhead') {
-      onSeekFrame(frame);
+      onSeekFrame(frame, true);
       return;
     }
 
@@ -112,12 +126,25 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
     if (mode.kind === 'in') {
       const nextStart = Math.min(frame, target.endFrame);
       onUpdateClipRange(target.id, nextStart, target.endFrame);
-      onSeekFrame(nextStart);
+      onSeekFrame(nextStart, true);
     } else if (mode.kind === 'out') {
       const nextEnd = Math.max(frame, target.startFrame);
       onUpdateClipRange(target.id, target.startFrame, nextEnd);
-      onSeekFrame(nextEnd);
+      onSeekFrame(nextEnd, true);
     }
+  };
+
+  const scheduleDragApply = (clientX: number, mode: DragMode) => {
+    pendingDragRef.current = { clientX, mode };
+    if (dragRafRef.current !== null) return;
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = null;
+      const pending = pendingDragRef.current;
+      pendingDragRef.current = null;
+      if (pending && pending.mode) {
+        applyDragAt(pending.clientX, pending.mode);
+      }
+    });
   };
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -130,15 +157,24 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragModeRef.current) return;
-    applyDragAt(e.clientX, dragModeRef.current);
+    scheduleDragApply(e.clientX, dragModeRef.current);
   };
 
   const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragModeRef.current) {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (pendingDragRef.current) {
+        applyDragAt(pendingDragRef.current.clientX, dragModeRef.current);
+        pendingDragRef.current = null;
+      }
       dragModeRef.current = null;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      onSeekSettled?.(clientXToFrame(e.clientX));
     }
   };
 
@@ -159,23 +195,38 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
   const handleCaliperPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (!dragModeRef.current) return;
     e.stopPropagation();
-    applyDragAt(e.clientX, dragModeRef.current);
+    scheduleDragApply(e.clientX, dragModeRef.current);
   };
 
   const handleCaliperPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (dragModeRef.current) {
       e.stopPropagation();
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (pendingDragRef.current) {
+        applyDragAt(pendingDragRef.current.clientX, dragModeRef.current);
+        pendingDragRef.current = null;
+      }
       dragModeRef.current = null;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
+      onSeekSettled?.(clientXToFrame(e.clientX));
     }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!video || isFullView) return;
+    if (!video) return;
     const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
     if (delta === 0) return;
+    e.preventDefault();
+    if (isFullView) {
+      const magnitude = e.ctrlKey ? 20 : e.shiftKey ? 10 : 1;
+      onStepFrames(Math.sign(delta) * magnitude);
+      return;
+    }
     const shift = Math.sign(delta) * windowSec * 0.15;
     const nextStart = Math.max(
       0,
@@ -467,4 +518,6 @@ export const TimelineDeck: React.FC<TimelineDeckProps> = ({
       )}
     </section>
   );
-};
+});
+
+TimelineDeck.displayName = 'TimelineDeck';

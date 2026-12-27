@@ -13,25 +13,29 @@ interface TransportBarProps {
   currentFrame: number;
   isPlaying: boolean;
   previewQuality: PreviewQuality;
+  autoHqOnStop: boolean;
   hasSelectedClip: boolean;
   onTogglePlay: () => void;
   onStepFrames: (delta: number) => void;
   onChangePreviewQuality: (quality: PreviewQuality) => void;
+  onToggleAutoHqOnStop: () => void;
   onSetInFromPlayhead: () => void;
   onSetOutFromPlayhead: () => void;
   onNewCrop: () => void;
 }
 
-export const TransportBar: React.FC<TransportBarProps> = ({
+export const TransportBar: React.FC<TransportBarProps> = React.memo(({
   video,
   baseStartIso,
   currentFrame,
   isPlaying,
   previewQuality,
+  autoHqOnStop,
   hasSelectedClip,
   onTogglePlay,
   onStepFrames,
   onChangePreviewQuality,
+  onToggleAutoHqOnStop,
   onSetInFromPlayhead,
   onSetOutFromPlayhead,
   onNewCrop,
@@ -151,7 +155,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             }`}
             disabled={!video}
             onClick={() => onChangePreviewQuality('fast')}
-            title="256px モノクロ超高速先読み（出力は元画質）"
+            title="320px カラー全尺超高速キャッシュ（出力は元画質）"
           >
             高速
           </button>
@@ -162,11 +166,32 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             }`}
             disabled={!video}
             onClick={() => onChangePreviewQuality('original')}
-            title="元画質カラー先読みキャッシュ（前後240fを高速コマ送り）"
+            title="元画質カラー先読みキャッシュ（移動中は320px高速ハイブリッド）"
           >
             元画質
           </button>
         </div>
+
+        {previewQuality === 'fast' && (
+          <button
+            type="button"
+            className={`btn btn-step ${autoHqOnStop ? 'btn-recessed' : ''}`}
+            disabled={!video}
+            onClick={onToggleAutoHqOnStop}
+            aria-pressed={autoHqOnStop}
+            title="停止時に現在の1フレームだけを自動で元画質にくっきり表示（移動中のラグゼロ）"
+            style={
+              autoHqOnStop
+                ? {
+                    borderColor: 'var(--accent-primary)',
+                    color: 'var(--accent-primary)',
+                  }
+                : undefined
+            }
+          >
+            停止時くっきり
+          </button>
+        )}
       </div>
 
       <button
@@ -180,4 +205,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       </button>
     </div>
   );
-};
+});
+
+TransportBar.displayName = 'TransportBar';

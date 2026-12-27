@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from backend.frame_cache import FrameCache
+from backend.frame_store import cleanup_stale_cache_dirs
 
 _MIME_OVERRIDES = {
     ".mp4": "video/mp4",
@@ -70,6 +71,7 @@ class MediaServer:
         if self._server is not None:
             return self._port
 
+        cleanup_stale_cache_dirs()
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -116,6 +118,7 @@ class MediaServer:
                     frame_str = (params.get("frame") or ["0"])[0]
                     max_dim_str = (params.get("max_dim") or [""])[0]
                     quality = (params.get("quality") or [""])[0].lower()
+                    exact = (params.get("exact") or ["0"])[0] in ("1", "true")
                     try:
                         frame_idx = max(0, int(frame_str))
                     except ValueError:
@@ -125,18 +128,30 @@ class MediaServer:
                     except ValueError:
                         max_dim = 0
                     parent._serve_frame(
-                        self, token, file_path, frame_idx, max_dim, quality
+                        self, token, file_path, frame_idx, max_dim, quality, exact
                     )
                     return
 
                 if parsed.path == "/prefetch":
                     center_str = (params.get("center") or ["0"])[0]
                     quality = (params.get("quality") or ["fast"])[0].lower()
+                    dir_str = (params.get("dir") or ["1"])[0]
+                    stride_str = (params.get("stride") or ["1"])[0]
                     try:
                         center = max(0, int(center_str))
                     except ValueError:
                         center = 0
-                    parent._serve_prefetch(self, token, center, quality)
+                    try:
+                        direction = -1 if int(dir_str) < 0 else 1
+                    except ValueError:
+                        direction = 1
+                    try:
+                        stride = max(1, min(120, abs(int(stride_str)) or 1))
+                    except ValueError:
+                        stride = 1
+                    parent._serve_prefetch(
+                        self, token, center, quality, direction, stride
+                    )
                     return
 
                 if parsed.path == "/frames_batch":
@@ -154,6 +169,60 @@ class MediaServer:
                     parent._serve_frames_batch(
                         self, token, start_frame, count, quality
                     )
+                    return
+
+                if parsed.path == "/frames_stride":
+                    start_str = (params.get("start") or ["0"])[0]
+                    step_str = (params.get("step") or ["1"])[0]
+                    count_str = (params.get("count") or ["48"])[0]
+                    quality = (params.get("quality") or ["fast"])[0].lower()
+                    try:
+                        start_frame = max(0, int(start_str))
+                    except ValueError:
+                        start_frame = 0
+                    try:
+                        step = int(step_str)
+                        if step == 0:
+                            step = 1
+                    except ValueError:
+                        step = 1
+                    try:
+                        count = max(1, min(120, int(count_str)))
+                    except ValueError:
+                        count = 48
+                    parent._serve_frames_stride(
+                        self, token, start_frame, step, count, quality
+                    )
+                    return
+
+                if parsed.path == "/sparse_map":
+                    parent._serve_sparse_map(self, token)
+                    return
+
+                if parsed.path == "/keyframes_range":
+                    start_str = (params.get("start") or ["0"])[0]
+                    end_str = (params.get("end") or ["0"])[0]
+                    limit_str = (params.get("limit") or ["240"])[0]
+                    try:
+                        start_frame = max(0, int(start_str))
+                    except ValueError:
+                        start_frame = 0
+                    try:
+                        end_frame = max(start_frame, int(end_str))
+                    except ValueError:
+                        end_frame = start_frame
+                    try:
+                        limit = max(1, min(400, int(limit_str)))
+                    except ValueError:
+                        limit = 240
+                    parent._serve_keyframes_range(
+                        self, token, start_frame, end_frame, limit
+                    )
+                    return
+
+                if parsed.path == "/cache_stats":
+                    quality = (params.get("quality") or ["fast"])[0].lower()
+                    parent._serve_cache_stats(self, token, quality)
                     return
 
                 if parsed.path == "/release":
@@ -208,15 +277,14 @@ class MediaServer:
         token = uuid.uuid4().hex
         path_obj = Path(file_path)
         fast_cache = FrameCache(
-            max_dim=256,
-            grayscale=True,
-            window_size=10500,
-            jpeg_qscale=15,
-            max_workers=8,
-            tier1_size=300,
-            chunk_size=1000,
-            abort_jump_threshold=400,
-            evict_margin=600,
+            max_dim=320,
+            grayscale=False,
+            disk_backed=True,
+            full_video=True,
+            jpeg_qscale=11,
+            tier1_size=400,
+            chunk_size=600,
+            abort_jump_threshold=600,
             auto_start=True,
         )
         fast_cache.open(
@@ -232,10 +300,11 @@ class MediaServer:
         hq_cache = FrameCache(
             max_dim=0,
             grayscale=False,
+            disk_backed=False,
+            full_video=False,
             window_size=240,
             jpeg_qscale=4,
-            max_workers=6,
-            tier1_size=40,
+            tier1_size=30,
             chunk_size=60,
             abort_jump_threshold=100,
             evict_margin=40,
@@ -365,6 +434,7 @@ class MediaServer:
         frame_idx: int,
         max_dim: int,
         quality: str = "",
+        exact: bool = False,
     ) -> None:
         cache_quality = (
             quality
@@ -374,10 +444,18 @@ class MediaServer:
         if cache_quality:
             cache = self.get_cache(token, cache_quality)
             if cache is not None:
-                jpg_bytes = cache.get_frame(frame_idx)
+                jpg_bytes = cache.get_frame(frame_idx, exact=exact)
                 if jpg_bytes is not None:
                     _send_bytes(handler, "image/jpeg", jpg_bytes)
                     return
+                # Superseded by a newer Latest-Wins request or failed cleanly;
+                # return 204 immediately so HTTP connections are never starved.
+                handler.send_response(HTTPStatus.NO_CONTENT)
+                handler.send_header("Content-Length", "0")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Access-Control-Allow-Origin", "*")
+                handler.end_headers()
+                return
 
         try:
             import cv2
@@ -420,12 +498,14 @@ class MediaServer:
         token: str,
         center: int,
         quality: str = "fast",
+        direction: int = 1,
+        stride: int = 1,
     ) -> None:
         cache = self.get_cache(token, quality)
         if cache is None:
             handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
             return
-        stats = cache.request_center(center)
+        stats = cache.request_center(center, direction=direction, stride=stride)
         body = json.dumps(stats).encode("utf-8")
         _send_bytes(handler, "application/json", body)
 
@@ -448,6 +528,88 @@ class MediaServer:
             chunks.append(data)
         payload = b"".join(chunks)
         _send_bytes(handler, "application/octet-stream", payload)
+
+    def _serve_frames_stride(
+        self,
+        handler: BaseHTTPRequestHandler,
+        token: str,
+        start_frame: int,
+        step: int,
+        count: int,
+        quality: str = "fast",
+    ) -> None:
+        cache = self.get_cache(token, quality)
+        if cache is None:
+            handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
+            return
+        items = cache.get_cached_stride(start_frame, step, count)
+        chunks = [struct.pack("<I", len(items))]
+        for idx, data in items:
+            chunks.append(struct.pack("<II", idx, len(data)))
+            chunks.append(data)
+        payload = b"".join(chunks)
+        _send_bytes(handler, "application/octet-stream", payload)
+
+    def _serve_sparse_map(
+        self,
+        handler: BaseHTTPRequestHandler,
+        token: str,
+    ) -> None:
+        cache = self.get_cache(token, "fast")
+        if cache is None:
+            handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
+            return
+        items, done = cache.get_sparse_map()
+        chunks = [struct.pack("<I", len(items))]
+        for idx, data in items:
+            chunks.append(struct.pack("<II", idx, len(data)))
+            chunks.append(data)
+        payload = b"".join(chunks)
+        handler.send_response(HTTPStatus.OK)
+        handler.send_header("Content-Type", "application/octet-stream")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.send_header("Access-Control-Expose-Headers", "X-Sparse-Done")
+        handler.send_header("X-Sparse-Done", "1" if done else "0")
+        handler.end_headers()
+        try:
+            handler.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+
+    def _serve_keyframes_range(
+        self,
+        handler: BaseHTTPRequestHandler,
+        token: str,
+        start_frame: int,
+        end_frame: int,
+        limit: int = 240,
+    ) -> None:
+        cache = self.get_cache(token, "fast")
+        if cache is None:
+            handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
+            return
+        items = cache.get_keyframes_in_range(start_frame, end_frame, limit)
+        chunks = [struct.pack("<I", len(items))]
+        for idx, data in items:
+            chunks.append(struct.pack("<II", idx, len(data)))
+            chunks.append(data)
+        payload = b"".join(chunks)
+        _send_bytes(handler, "application/octet-stream", payload)
+
+    def _serve_cache_stats(
+        self,
+        handler: BaseHTTPRequestHandler,
+        token: str,
+        quality: str = "fast",
+    ) -> None:
+        cache = self.get_cache(token, quality)
+        if cache is None:
+            handler.send_error(HTTPStatus.NOT_FOUND, "Cache not found")
+            return
+        body = json.dumps(cache.get_stats()).encode("utf-8")
+        _send_bytes(handler, "application/json", body)
 
     def _serve_release(
         self,
